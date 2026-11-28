@@ -5,7 +5,7 @@
 import { delta, price, YEAR_MS, type Side } from "../math.js";
 
 export type Status = "open" | "closed";
-export type CloseReason = "expiry" | "floor" | "manual" | "error" | "fuel";
+export type CloseReason = "expiry" | "floor" | "manual" | "error" | "fuel" | "liquidated";
 
 export interface LogEntry {
   t: number;
@@ -53,6 +53,17 @@ export interface Position {
   tier?: string;
   /** yutori's builder fee paid on this position's orders, USD. */
   protocolFees?: number;
+  /** Isolated margin is kept above the budget so Hyperliquid cannot liquidate before the floor. */
+  marginGuard?: boolean;
+}
+
+/**
+ * Margin an option needs so Hyperliquid cannot liquidate its perp before the floor: the whole
+ * budget with a 5% cushion, plus the maintenance margin on the full option size (half the
+ * initial margin at the coin's maximum leverage).
+ */
+export function marginNeeded(budget: number, notional: number, maxLeverage: number): number {
+  return budget * 1.05 + notional / (2 * maxLeverage);
 }
 
 export interface Rules {
@@ -63,6 +74,9 @@ export interface Rules {
 }
 
 export const DEFAULT_RULES: Rules = { band: 0.05, floorBuffer: 0.03 };
+
+/** Hyperliquid refuses orders worth less than this (USD). */
+export const MIN_ORDER_USD = 10;
 
 /** Mark-to-market result of the replica, after fees and funding. */
 export const equity = (p: Position, mark: number) => p.cash + p.held * mark - p.funding;

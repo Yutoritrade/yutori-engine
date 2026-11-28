@@ -56,6 +56,10 @@ export interface Exchange {
   freeMargin(user: `0x${string}`, coin: string): Promise<number>;
   /** Live: the user's signed position size in this coin on Hyperliquid right now. Paper: null (unknown). */
   positionSize(user: `0x${string}`, coin: string): Promise<number | null>;
+  /** Live: margin behind the user's isolated position in this coin (null if none, cross, or paper). */
+  isolatedMargin(user: `0x${string}`, coin: string): Promise<number | null>;
+  /** Live: move `usd` of free USDC into the isolated position's margin. Paper: nothing. */
+  addMargin(user: `0x${string}`, coin: string, usd: number, long: boolean, agentKey: `0x${string}` | null): Promise<void>;
   /** Live with a builder code: has the user approved at least our fee? Otherwise true. */
   builderApproved(user: `0x${string}`): Promise<boolean>;
   /** The builder code orders carry, if any (shown to the site so it can ask for approval). */
@@ -153,6 +157,12 @@ export class PaperExchange implements Exchange {
   async builderApproved() {
     return true;
   }
+
+  async isolatedMargin() {
+    return null;
+  }
+
+  async addMargin() {}
 
   async agentApproved() {
     return true;
@@ -286,6 +296,21 @@ export class HyperliquidExchange implements Exchange {
     const state = await this.info.clearinghouseState(dex ? { user, dex } : { user });
     const p = state.assetPositions.find((a) => a.position.coin === coin);
     return p ? Number(p.position.szi) : 0;
+  }
+
+  async isolatedMargin(user: `0x${string}`, coin: string) {
+    const dex = dexOf(coin);
+    const state = await this.info.clearinghouseState(dex ? { user, dex } : { user });
+    const p = state.assetPositions.find((a) => a.position.coin === coin);
+    if (!p || p.position.leverage.type !== "isolated") return null;
+    return Number(p.position.marginUsed);
+  }
+
+  async addMargin(user: `0x${string}`, coin: string, usd: number, long: boolean, agentKey: `0x${string}` | null) {
+    if (!agentKey) throw new Error("no agent key for this user");
+    const a = (await this.assets()).get(coin);
+    if (!a) throw new Error(`unknown coin ${coin}`);
+    await this.client(agentKey).updateIsolatedMargin({ asset: a.asset, isBuy: long, ntli: Math.round(usd * 1e6) });
   }
 
   async freeMargin(user: `0x${string}`, coin: string) {

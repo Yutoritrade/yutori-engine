@@ -21,7 +21,7 @@ in HYPE.
 | `src/` (rest) | Option math (Black–Scholes, delta) and a replication backtest |
 | `test/` | Unit tests for the engine core, the runner and the tokenomics |
 | `contracts/` | Solidity: staking vault, fuel tank, flywheel, creator-fee reward stream, with tests |
-| `scripts/` | Smoke test, account check, on-chain deployment check, explorer verification, flywheel round |
+| `scripts/` | Smoke test, account check, on-chain deployment check, explorer verification, flywheel round, market probes, a multisig rehearsal on a fork |
 
 ## How a position works
 
@@ -36,7 +36,12 @@ in HYPE.
    and resizes when they differ by more than 5% of the units.
 5. It closes when the result reaches 97% of the budget (the rest is room for
    the closing fill), at expiry, or when the trader closes.
-6. Orders go through a per-wallet Hyperliquid agent key. Agent keys can trade
+6. In isolated margin, the engine keeps the position's margin at the whole
+   budget plus maintenance, so the floor always comes before a liquidation.
+   If Hyperliquid closes the perp anyway, the option is closed, never reopened.
+7. Resizes smaller than Hyperliquid's $10 minimum order wait until the gap is
+   worth an order.
+8. Orders go through a per-wallet Hyperliquid agent key. Agent keys can trade
    but cannot withdraw; Hyperliquid enforces that. Keys are stored sealed with
    AES-GCM under `ENGINE_SECRET`.
 
@@ -84,6 +89,14 @@ list with defaults is at the top of `src/engine/main.ts`.
 | `ENGINE_ADMIN` | The one wallet that may use the admin API |
 | `ENGINE_ORIGIN` | Allowed site origins, for CORS |
 | `ELYSIUM_ANCHOR_KEY` | Optional anchor wallet; on mainnet the engine's own sealed wallet is used when it is not set |
+
+## Guards
+
+- One open at a time per wallet, and one yutori position per coin per account.
+- Ticks, opens and closes run strictly one after another.
+- Reads that reach Hyperliquid or Elysium are cached, and each client IP is
+  rate-limited, so polling cannot get the engine's own IP throttled.
+- Only an empty fuel tank closes a position for fuel; an RPC error is retried.
 
 ## Controls while it runs
 

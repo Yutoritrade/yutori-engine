@@ -9,9 +9,9 @@ export interface Market {
   group: "crypto" | "stocks" | "commodities";
 }
 
-const crypto = ["BTC", "ETH", "HYPE", "SOL", "XRP", "BNB", "LINK", "AAVE", "ENA", "NEAR", "ZEC"];
-const stocks = ["NVDA", "TSLA", "AAPL", "MSFT", "MU", "SP500", "XYZ100"];
-const commodities = ["GOLD", "SILVER", "CL"];
+const crypto = ["BTC", "ETH", "HYPE", "SOL", "XRP", "BNB", "LINK", "AAVE", "ENA", "NEAR", "ZEC", "DOGE", "SUI", "ADA", "AVAX", "LTC", "UNI", "TAO", "XMR", "WLD", "ZRO"];
+const stocks = ["NVDA", "TSLA", "AAPL", "MSFT", "MU", "SP500", "XYZ100", "GOOGL", "META", "AMZN", "AMD", "INTC", "TSM", "PLTR", "MSTR", "COIN", "CRCL", "HOOD", "NBIS", "RKLB", "JP225", "EWY"];
+const commodities = ["GOLD", "SILVER", "CL", "BRENTOIL", "COPPER", "NATGAS"];
 
 export const MARKETS: Market[] = [
   ...crypto.map((s) => ({ symbol: s, coin: s, dex: "" as const, group: "crypto" as const })),

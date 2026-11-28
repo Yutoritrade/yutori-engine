@@ -24,7 +24,7 @@ import { createServer, type IncomingMessage, type ServerResponse } from "node:ht
 import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
 import { verifyRequest, type Signed } from "./auth.js";
 import { builderRate, type Exchange } from "./exchange.js";
-import { equity, type MarginMode, type OpenRequest, type Position } from "./position.js";
+import { equity, marginNeeded, type MarginMode, type OpenRequest, type Position } from "./position.js";
 import { marketBySymbol } from "./symbols.js";
 import { findPool, inspectToken, MarketPrice, marketPriceUsd, TokenChain, verifyDeployment } from "./token.js";
 import type { TokenSettings } from "./store.js";
@@ -199,6 +199,37 @@ export function startServer(opts: {
   };
   const origins = opts.origin.split(",").map((o) => o.trim()).filter(Boolean);
 
+  // Short-lived caches for reads that go out to Hyperliquid or Elysium. A failed read is not kept.
+  const cache = new Map<string, { at: number; value: Promise<unknown> }>();
+  const cached = <T>(key: string, ms: number, load: () => Promise<T>): Promise<T> => {
+    const hit = cache.get(key);
+    if (hit && Date.now() - hit.at < ms) return hit.value as Promise<T>;
+    const value = load();
+    cache.set(key, { at: Date.now(), value });
+    value.catch(() => cache.delete(key));
+    if (cache.size > 5000) for (const [k, v] of cache) if (Date.now() - v.at > 60_000) cache.delete(k);
+    return value;
+  };
+
+  // Requests per client IP per minute; the site's own polling stays far below it.
+  const RATE_PER_MIN = 240;
+  const hits = new Map<string, { windowAt: number; n: number }>();
+  const limited = (req: IncomingMessage) => {
+    const ip = String(req.headers["x-forwarded-for"] ?? "").split(",")[0]?.trim() || req.socket.remoteAddress || "?";
+    const now = Date.now();
+    const h = hits.get(ip);
+    if (!h || now - h.windowAt >= 60_000) {
+      hits.set(ip, { windowAt: now, n: 1 });
+      if (hits.size > 20_000) for (const [k, v] of hits) if (now - v.windowAt >= 60_000) hits.delete(k);
+      return false;
+    }
+    h.n += 1;
+    return h.n > RATE_PER_MIN;
+  };
+
+  /** Wallets with an open request in flight: a second one waits its turn by being refused. */
+  const opening = new Set<string>();
+
   const signed = async <T>(action: string, body: unknown): Promise<Signed<T>> => {
     const req = body as Signed<T>;
     const check = await verifyRequest(action, req, Date.now());
@@ -267,6 +298,7 @@ export function startServer(opts: {
     try {
       const url = new URL(req.url ?? "/", "http://engine");
       if (req.method === "OPTIONS") return send(res, 204, {}, origin);
+      if (limited(req)) return send(res, 429, { error: "too many requests, slow down" }, origin);
 
       if (req.method === "GET" && url.pathname === "/health") {
         const builder = exchange.builder ? { address: exchange.builder.address, rate: builderRate(exchange.builder) } : null;
@@ -279,7 +311,7 @@ export function startServer(opts: {
       if (req.method === "GET" && url.pathname === "/account") {
         const user = url.searchParams.get("user") ?? "";
         if (!/^0x[0-9a-fA-F]{40}$/.test(user)) return send(res, 400, { error: "user address required" }, origin);
-        const a = await accountOf(user as `0x${string}`);
+        const a = await cached(`account:${user.toLowerCase()}`, 10_000, () => accountOf(user as `0x${string}`));
         return send(res, 200, { data: { token: Boolean(token), tier: a.tier, staked: a.staked, stakeUsd: a.stakeUsd, fuel: a.fuel, rewardsHype: a.rewardsHype, exit: a.exit, priceUsd: token?.priceUsd ?? null } }, origin);
       }
 
@@ -325,6 +357,29 @@ export function startServer(opts: {
         }, origin);
       }
 
+      // One position by id, for its shareable page. The id is a random UUID; the page shows
+      // the trade and a shortened trader address, never the full one.
+      const one = /^\/positions\/([0-9a-f-]{36})$/.exec(url.pathname);
+      if (req.method === "GET" && one) {
+        const p = store.positions((x) => x.id === one[1])[0];
+        if (!p) return send(res, 404, { error: "no such position" }, origin);
+        const anchors = store
+          .anchors((a) => a.positions.includes(p.id))
+          .map((a) => ({ hash: a.hash, tx: a.tx, status: a.status, chainId: a.chainId, createdAt: a.createdAt }));
+        const trader = `${p.user.slice(0, 6)}…${p.user.slice(-4)}`;
+        return send(res, 200, { data: { ...view(p, anchors), trader, network: exchange.network } }, origin);
+      }
+
+      // Free margin the engine will check before opening, so the ticket can warn first.
+      if (req.method === "GET" && url.pathname === "/margin") {
+        const user = url.searchParams.get("user") ?? "";
+        const m = marketBySymbol(url.searchParams.get("symbol") ?? "");
+        if (!/^0x[0-9a-fA-F]{40}$/.test(user) || !m) return send(res, 400, { error: "user and symbol required" }, origin);
+        if (exchange.network === "paper") return send(res, 200, { data: { free: null } }, origin);
+        const free = await cached(`margin:${user.toLowerCase()}:${m.coin}`, 10_000, () => exchange.freeMargin(user as `0x${string}`, m.coin));
+        return send(res, 200, { data: { free } }, origin);
+      }
+
       if (req.method === "GET" && url.pathname === "/positions") {
         const user = url.searchParams.get("user") ?? "";
         if (!/^0x[0-9a-fA-F]{40}$/.test(user)) return send(res, 400, { error: "user address required" }, origin);
@@ -340,7 +395,10 @@ export function startServer(opts: {
             ),
           );
         // Whether the wallet has approved yutori's builder fee on Hyperliquid (asked only once the agent is approved).
-        const feeApproved = exchange.network !== "paper" && agent?.approved ? await exchange.builderApproved(user as `0x${string}`).catch(() => null) : null;
+        const feeApproved =
+          exchange.network !== "paper" && agent?.approved
+            ? await cached(`fee:${user.toLowerCase()}`, 60_000, () => exchange.builderApproved(user as `0x${string}`)).catch(() => null)
+            : null;
         return send(res, 200, { data: { network: exchange.network, agent: agent ? { address: agent.agent, approved: agent.approved, feeApproved } : null, positions: list } }, origin);
       }
 
@@ -543,6 +601,10 @@ export function startServer(opts: {
 
       if (url.pathname === "/positions") {
         const r = await signed<OpenPayload>("open", body);
+        const who = r.user.toLowerCase();
+        if (opening.has(who)) return send(res, 409, { error: "another open from this wallet is still in progress" }, origin);
+        opening.add(who);
+        try {
         if (existsSync(limits.pauseFile)) return send(res, 503, { error: "new positions are paused" }, origin);
         const account = await accountOf(r.user);
         const open = await validateOpen(r.user, r.payload, account.tier);
@@ -567,8 +629,10 @@ export function startServer(opts: {
             }
           }
           if (exchange.network === "paper") return;
-          // The perp can grow to the full option size; that must fit in free margin at the chosen leverage.
-          const need = (sized.units * mark) / open.leverage;
+          // Enough margin that the floor, not a liquidation, ends the trade: the whole budget plus
+          // maintenance, and never less than the full option size at the chosen leverage.
+          const maxLev = (await exchange.assets()).get(open.coin)?.maxLeverage ?? open.leverage;
+          const need = Math.max((sized.units * mark) / open.leverage, marginNeeded(open.budget, sized.units * mark, maxLev));
           const free = await exchange.freeMargin(r.user, open.coin);
           if (free < need) {
             throw Object.assign(
@@ -581,7 +645,12 @@ export function startServer(opts: {
           },
           account.tier.realizedMarkup,
         );
+        // Fresh numbers for this wallet on its next read.
+        for (const k of [...cache.keys()]) if (k.includes(who)) cache.delete(k);
         return send(res, 200, { data: view(pos) }, origin);
+        } finally {
+          opening.delete(who);
+        }
       }
 
       if (url.pathname === "/positions/close") {

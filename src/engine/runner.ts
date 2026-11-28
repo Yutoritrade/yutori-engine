@@ -9,7 +9,7 @@
 
 import { randomUUID } from "node:crypto";
 import { existsSync, unlinkSync } from "node:fs";
-import { accrueFunding, applyFill, decide, equity, newPosition, note, type OpenRequest, type Position, type Rules, DEFAULT_RULES } from "./position.js";
+import { accrueFunding, applyFill, decide, equity, newPosition, note, type OpenRequest, type Position, type Rules, DEFAULT_RULES, marginNeeded, MIN_ORDER_USD } from "./position.js";
 import { canonical, collect, type Anchorer } from "./anchor.js";
 import type { Exchange } from "./exchange.js";
 import type { Store } from "./store.js";
@@ -18,6 +18,18 @@ import type { TokenChain } from "./token.js";
 import { fuelTokens, overshootUsd, premiumTokens } from "./tokenomics.js";
 
 export const MAX_ERRORS = 5;
+
+/** The fuel tank's custom error, by name or by its selector. */
+const isOutOfFuel = (e: unknown) => /NotEnoughFuel|0x15993633/.test(String((e as Error)?.message ?? e));
+
+/**
+ * Take a size the account reached outside the engine (a manual trade, a liquidation) as if it
+ * traded at `mark`, so equity stays the mark-to-market of what is really held.
+ */
+function bookOutside(pos: Position, actual: number, mark: number) {
+  pos.cash -= (actual - pos.held) * mark;
+  pos.held = actual;
+}
 /** How often, on live networks, the account's positions are checked against the engine's book. */
 export const RECONCILE_MS = 60_000;
 
@@ -42,6 +54,16 @@ export class Runner {
   private lastAnchorAt = Date.now();
   private lastReconcileAt = 0;
   private closedSinceAnchor = false;
+  /** Serialises ticks, opens and closes: each waits for the one before it. */
+  private lock: Promise<unknown> = Promise.resolve();
+
+  private exclusive<T>(fn: () => Promise<T>): Promise<T> {
+    const run = this.lock.then(fn, fn);
+    this.lock = run.catch(() => undefined);
+    return run;
+  }
+  /** When a failed (non-empty-tank) fuel charge was last noted, per position, to keep the log quiet. */
+  private fuelRetryNoted = new Map<string, number>();
 
   constructor(
     private exchange: Exchange,
@@ -88,7 +110,14 @@ export class Runner {
     const { vol, source } = await volFor(req.coin, req.days, Date.now(), realizedMarkup);
     const now = Date.now();
     const pos = newPosition(randomUUID(), req, mark, vol, source, now);
+    // New isolated positions keep their margin above the budget (older ones are left as they were).
+    pos.marginGuard = req.margin === "isolated";
     await precheck?.(pos, mark);
+    return this.exclusive(() => this.place(req, pos, mark, now));
+  }
+
+  /** The trading half of an open, run with no tick in between. */
+  private async place(req: OpenRequest, pos: Position, mark: number, now: number): Promise<Position> {
     // Leverage and margin mode are set per coin on the account before the first order.
     await this.exchange.setLeverage(
       req.user,
@@ -107,15 +136,19 @@ export class Runner {
     }
     this.store.addPosition(pos);
     await this.step(pos, mark, 0, now);
+    await this.guardMargin(pos, mark, Date.now());
     await this.store.save();
     return pos;
   }
 
   async close(pos: Position) {
-    const snap = await this.exchange.snapshot();
-    const mark = snap.marks.get(pos.coin) ?? pos.lastMark;
-    await this.closeOut(pos, mark, "manual", Date.now());
-    await this.store.save();
+    return this.exclusive(async () => {
+      if (pos.status !== "open") return;
+      const snap = await this.exchange.snapshot();
+      const mark = snap.marks.get(pos.coin) ?? pos.lastMark;
+      await this.closeOut(pos, mark, "manual", Date.now());
+      await this.store.save();
+    });
   }
 
   /** Send a batch if one is due: on the interval, or right after a close. */
@@ -139,6 +172,14 @@ export class Runner {
     if (this.busy) return;
     this.busy = true;
     try {
+      await this.exclusive(() => this.tickOnce());
+    } finally {
+      this.busy = false;
+    }
+  }
+
+  private async tickOnce() {
+    {
       await this.anchor().catch((e) => this.log(`anchor failed: ${(e as Error).message}`));
       const open = this.store.positions((p) => p.status === "open");
       if (open.length === 0) return;
@@ -174,8 +215,6 @@ export class Runner {
         await this.step(pos, mark, snap.funding.get(pos.coin) ?? 0, now);
       }
       await this.store.save();
-    } finally {
-      this.busy = false;
     }
   }
 
@@ -189,11 +228,40 @@ export class Runner {
     for (const pos of open) {
       const actual = await this.exchange.positionSize(pos.user, pos.coin).catch(() => null);
       if (actual === null) continue;
+      // Hyperliquid closed the perp on its own (a liquidation): end the option rather than reopen it.
+      if (pos.marginGuard && actual === 0 && Math.abs(pos.held) > 0) {
+        note(pos, { t: now, kind: "error", text: "the perp is gone from the account (liquidated on Hyperliquid); closing the option" });
+        this.log(`${pos.id} ${pos.coin} perp gone from the account; closing as liquidated`);
+        bookOutside(pos, 0, pos.lastMark);
+        await this.closeOut(pos, pos.lastMark, "liquidated", now);
+        continue;
+      }
       if (Math.abs(actual - pos.held) > Math.max(1e-9, Math.abs(pos.units) * 0.01)) {
         note(pos, { t: now, kind: "error", text: `account holds ${actual}, engine expected ${pos.held.toPrecision(6)}; taking the account's size` });
         this.log(`${pos.id} ${pos.coin} out of sync: account ${actual}, engine ${pos.held}`);
-        pos.held = actual;
+        bookOutside(pos, actual, pos.lastMark);
       }
+      await this.guardMargin(pos, pos.lastMark, now);
+    }
+  }
+
+  /**
+   * Keep an isolated position's margin at least the budget plus maintenance, so the floor
+   * closes the option before Hyperliquid could liquidate its perp. Tops up from free USDC.
+   */
+  private async guardMargin(pos: Position, mark: number, now: number) {
+    if (!pos.marginGuard || pos.status !== "open" || pos.held === 0 || this.exchange.network === "paper") return;
+    try {
+      const asset = (await this.exchange.assets()).get(pos.coin);
+      const current = await this.exchange.isolatedMargin(pos.user, pos.coin);
+      if (!asset || current === null) return;
+      const target = marginNeeded(pos.budget, pos.units * mark, asset.maxLeverage);
+      const short = target - current;
+      if (short <= Math.max(0.5, pos.budget * 0.02)) return;
+      await this.exchange.addMargin(pos.user, pos.coin, short, pos.held > 0, this.store.agentKey(pos.user));
+      note(pos, { t: now, kind: "note", text: `margin topped up by $${short.toFixed(2)} to $${target.toFixed(2)}, so the floor comes before any liquidation` });
+    } catch (e) {
+      note(pos, { t: now, kind: "error", text: `margin top-up failed: ${(e as Error).message.split("\n")[0]}` });
     }
   }
 
@@ -215,8 +283,16 @@ export class Runner {
         pos.fuelBurned = (pos.fuelBurned ?? 0) + tokens;
         note(pos, { t: now, kind: "note", text: `fuel: burned ${tokens.toFixed(4)} $YTR for ${hours}h` });
       } catch (e) {
-        note(pos, { t: now, kind: "error", text: `fuel ran out (${(e as Error).message.split("\n")[0]}); closing` });
-        await this.closeOut(pos, pos.lastMark, "fuel", now);
+        const msg = (e as Error).message.split("\n")[0] ?? "";
+        if (isOutOfFuel(e)) {
+          note(pos, { t: now, kind: "error", text: `fuel ran out (${msg}); closing` });
+          await this.closeOut(pos, pos.lastMark, "fuel", now);
+        } else if (now - (this.fuelRetryNoted.get(pos.id) ?? 0) > 600_000) {
+          // Not the trader's fault (RPC down, engine out of gas): keep the position, retry next tick.
+          this.fuelRetryNoted.set(pos.id, now);
+          note(pos, { t: now, kind: "error", text: `fuel charge failed, will retry: ${msg}` });
+          this.log(`${pos.id} fuel charge failed, retrying: ${msg}`);
+        }
       }
     }
   }
@@ -228,6 +304,9 @@ export class Runner {
     const d = decide(pos, mark, now, this.opts.rules ?? DEFAULT_RULES);
     if (d.kind === "close") return this.closeOut(pos, mark, d.reason, now);
     if (d.kind === "hold") return;
+    // Hyperliquid rejects orders under $10. A smaller resize would fail, count as an error and
+    // after five close the option, so hold until the gap is worth an order.
+    if (Math.abs(d.target - pos.held) * mark < MIN_ORDER_USD) return;
     await this.trade(pos, d.target - pos.held, mark, false, now, `resize to ${d.target.toPrecision(4)}`);
   }
 
