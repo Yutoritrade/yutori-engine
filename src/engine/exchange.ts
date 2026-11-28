@@ -1,0 +1,313 @@
+// Where the engine's orders go. Two implementations with one interface:
+//   PaperExchange       fills at the live mark plus slippage, books fees; no keys.
+//   HyperliquidExchange sends IOC orders with the user's agent key (testnet or mainnet),
+//                       tagged with yutori's builder code so the protocol fee is
+//                       charged by Hyperliquid itself, and books the exact fees
+//                       from the account's fills.
+
+import { ExchangeClient, HttpTransport, InfoClient } from "@nktkas/hyperliquid";
+import { SymbolConverter } from "@nktkas/hyperliquid/utils";
+import { privateKeyToAccount } from "viem/accounts";
+import { dexOf } from "./symbols.js";
+
+export type Network = "paper" | "testnet" | "mainnet";
+
+export interface MarketSnapshot {
+  marks: Map<string, number>;
+  funding: Map<string, number>; // hourly rate
+}
+
+export interface Fill {
+  size: number; // signed, what actually filled
+  price: number;
+  fee: number; // everything paid on the order: exchange fee + yutori's builder fee
+  /** yutori's builder fee within `fee`, USD: the protocol's revenue from this fill. */
+  protocolFee?: number;
+}
+
+export interface TradeIntent {
+  user: `0x${string}`;
+  coin: string;
+  size: number; // signed: buy > 0
+  mark: number;
+  reduceOnly: boolean;
+}
+
+/** What the engine needs to know to trade one coin. */
+export interface AssetInfo {
+  coin: string;
+  asset: number; // Hyperliquid asset id (builder dexes: 100000 + dex × 10000 + index)
+  szDecimals: number;
+  maxLeverage: number;
+  /** The market only allows isolated margin. */
+  isolatedOnly: boolean;
+}
+
+export interface Exchange {
+  readonly network: Network;
+  snapshot(): Promise<MarketSnapshot>;
+  assets(): Promise<Map<string, AssetInfo>>;
+  /** Live: set cross or isolated leverage on the user's account for this coin. Paper: nothing. */
+  setLeverage(user: `0x${string}`, coin: string, isCross: boolean, leverage: number, agentKey: `0x${string}` | null): Promise<void>;
+  execute(intent: TradeIntent, agentKey: `0x${string}` | null): Promise<Fill>;
+  /** Live only: is `agent` approved for `user` right now? Paper says yes. */
+  agentApproved(user: `0x${string}`, agent: `0x${string}`): Promise<boolean>;
+  /** Live only: USDC the user can put up as margin on the coin's dex. Paper says Infinity. */
+  freeMargin(user: `0x${string}`, coin: string): Promise<number>;
+  /** Live: the user's signed position size in this coin on Hyperliquid right now. Paper: null (unknown). */
+  positionSize(user: `0x${string}`, coin: string): Promise<number | null>;
+  /** Live with a builder code: has the user approved at least our fee? Otherwise true. */
+  builderApproved(user: `0x${string}`): Promise<boolean>;
+  /** The builder code orders carry, if any (shown to the site so it can ask for approval). */
+  readonly builder: Builder | null;
+}
+
+export interface Builder {
+  address: `0x${string}`;
+  /** Fee in tenths of a basis point: 50 = 0.05%. Hyperliquid caps perps at 100. */
+  feeTenthsBps: number;
+}
+
+/** "0.05%" for 50 tenths of a bp, the form approveBuilderFee wants. */
+export const builderRate = (b: Builder) => `${(b.feeTenthsBps / 1000).toFixed(4).replace(/0+$/, "").replace(/\.$/, "")}%`;
+
+export const TAKER_FEE = 0.00045;
+/** How far through the mark an IOC order may fill. */
+export const MAX_SLIPPAGE = 0.01;
+const PAPER_SLIPPAGE = 0.0003;
+
+/** The dexes the engine reads: Hyperliquid's main perps and XYZ (stocks, indices, commodities). */
+const DEXES = ["", "xyz"] as const;
+
+async function snapshotFrom(info: InfoClient): Promise<MarketSnapshot> {
+  const marks = new Map<string, number>();
+  const funding = new Map<string, number>();
+  const all = await Promise.all(DEXES.map((dex) => info.metaAndAssetCtxs(dex ? { dex } : undefined)));
+  for (const [meta, ctxs] of all) {
+    meta.universe.forEach((asset, i) => {
+      const ctx = ctxs[i];
+      if (!ctx || asset.isDelisted) return;
+      const mark = Number(ctx.markPx);
+      if (Number.isFinite(mark) && mark > 0) marks.set(asset.name, mark);
+      funding.set(asset.name, Number(ctx.funding));
+    });
+  }
+  return { marks, funding };
+}
+
+/** Asset ids from the SDK's converter (they differ between mainnet and testnet), limits from meta. */
+async function loadAssets(transport: HttpTransport, info: InfoClient): Promise<Map<string, AssetInfo>> {
+  const converter = await SymbolConverter.create({ transport, dexs: ["xyz"] });
+  const out = new Map<string, AssetInfo>();
+  for (const dex of DEXES) {
+    const meta = await info.meta(dex ? { dex } : undefined);
+    for (const a of meta.universe) {
+      if (a.isDelisted) continue;
+      const asset = converter.getAssetId(a.name);
+      if (asset === undefined) continue;
+      out.set(a.name, {
+        coin: a.name,
+        asset,
+        szDecimals: a.szDecimals,
+        maxLeverage: a.maxLeverage,
+        isolatedOnly: Boolean(a.onlyIsolated) || a.marginMode === "strictIsolated" || a.marginMode === "noCross",
+      });
+    }
+  }
+  return out;
+}
+
+export class PaperExchange implements Exchange {
+  readonly network = "paper" as const;
+  constructor(readonly builder: Builder | null = null) {}
+  // Paper trades against real mainnet prices and mainnet market rules.
+  private transport = new HttpTransport();
+  private info = new InfoClient({ transport: this.transport });
+  private assetCache: Promise<Map<string, AssetInfo>> | null = null;
+
+  snapshot() {
+    return snapshotFrom(this.info);
+  }
+
+  assets() {
+    this.assetCache ??= loadAssets(this.transport, this.info).catch((e) => {
+      this.assetCache = null;
+      throw e;
+    });
+    return this.assetCache;
+  }
+
+  async setLeverage() {}
+
+  async positionSize() {
+    return null;
+  }
+
+  async execute(intent: TradeIntent): Promise<Fill> {
+    const px = intent.mark * (1 + Math.sign(intent.size) * PAPER_SLIPPAGE);
+    const builderRate = this.builder ? this.builder.feeTenthsBps / 1e5 : 0;
+    const notional = Math.abs(intent.size) * px;
+    return { size: intent.size, price: px, fee: notional * (TAKER_FEE + builderRate), protocolFee: notional * builderRate };
+  }
+
+  async builderApproved() {
+    return true;
+  }
+
+  async agentApproved() {
+    return true;
+  }
+
+  async freeMargin() {
+    return Number.POSITIVE_INFINITY;
+  }
+}
+
+/** Hyperliquid's price rule: at most 5 significant figures and 6 − szDecimals decimals. */
+export function roundPrice(px: number, szDecimals: number): string {
+  const sig = Number(px.toPrecision(5));
+  const decimals = Math.max(0, 6 - szDecimals);
+  return String(Number(sig.toFixed(decimals)));
+}
+
+/** Sizes are rounded toward zero, so the engine never trades more than it decided. */
+export function roundSize(size: number, szDecimals: number): number {
+  const f = 10 ** szDecimals;
+  return Math.trunc(size * f) / f;
+}
+
+export class HyperliquidExchange implements Exchange {
+  private transport: HttpTransport;
+  private info: InfoClient;
+  private assetCache: Promise<Map<string, AssetInfo>> | null = null;
+  private clients = new Map<string, ExchangeClient>();
+
+  constructor(
+    readonly network: "testnet" | "mainnet",
+    readonly builder: Builder | null = null,
+  ) {
+    this.transport = new HttpTransport({ isTestnet: network === "testnet" });
+    this.info = new InfoClient({ transport: this.transport });
+  }
+
+  snapshot() {
+    return snapshotFrom(this.info);
+  }
+
+  assets() {
+    this.assetCache ??= loadAssets(this.transport, this.info).catch((e) => {
+      this.assetCache = null;
+      throw e;
+    });
+    return this.assetCache;
+  }
+
+  async setLeverage(user: `0x${string}`, coin: string, isCross: boolean, leverage: number, agentKey: `0x${string}` | null) {
+    if (!agentKey) throw new Error("no agent key for this user");
+    const a = (await this.assets()).get(coin);
+    if (!a) throw new Error(`unknown coin ${coin}`);
+    await this.client(agentKey).updateLeverage({ asset: a.asset, isCross, leverage });
+  }
+
+  private client(agentKey: `0x${string}`) {
+    let c = this.clients.get(agentKey);
+    if (!c) {
+      c = new ExchangeClient({ transport: this.transport, wallet: privateKeyToAccount(agentKey) });
+      this.clients.set(agentKey, c);
+    }
+    return c;
+  }
+
+  async execute(intent: TradeIntent, agentKey: `0x${string}` | null): Promise<Fill> {
+    if (!agentKey) throw new Error("no agent key for this user");
+    const m = (await this.assets()).get(intent.coin);
+    if (!m) throw new Error(`unknown coin ${intent.coin}`);
+    const size = roundSize(Math.abs(intent.size), m.szDecimals);
+    if (size === 0) return { size: 0, price: intent.mark, fee: 0 };
+    const buy = intent.size > 0;
+    const limit = intent.mark * (buy ? 1 + MAX_SLIPPAGE : 1 - MAX_SLIPPAGE);
+    const res = await this.client(agentKey).order(
+      {
+        orders: [
+          {
+            a: m.asset,
+            b: buy,
+            p: roundPrice(limit, m.szDecimals),
+            s: String(size),
+            r: intent.reduceOnly,
+            t: { limit: { tif: "Ioc" } },
+          },
+        ],
+        grouping: "na",
+        ...(this.builder ? { builder: { b: this.builder.address, f: this.builder.feeTenthsBps } } : {}),
+      },
+    );
+    const status = res.response.data.statuses[0];
+    if (!status || typeof status !== "object" || !("filled" in status)) {
+      throw new Error(`order not filled: ${JSON.stringify(status)}`);
+    }
+    const filled = Number(status.filled.totalSz);
+    const px = Number(status.filled.avgPx);
+    const builderRate = this.builder ? this.builder.feeTenthsBps / 1e5 : 0;
+    const exact = await this.feesFor(intent.user, status.filled.oid).catch(() => null);
+    return {
+      size: buy ? filled : -filled,
+      price: px,
+      fee: exact ? exact.total : filled * px * (TAKER_FEE + builderRate),
+      protocolFee: exact ? exact.builder : filled * px * builderRate,
+    };
+  }
+
+  /** Exchange and builder fee actually charged on one order, from the account's fills. */
+  private async feesFor(user: `0x${string}`, oid: number): Promise<{ total: number; builder: number } | null> {
+    const fills = await this.info.userFillsByTime({ user, startTime: Date.now() - 5 * 60_000 });
+    const mine = fills.filter((f) => f.oid === oid);
+    if (mine.length === 0) return null;
+    const builder = mine.reduce((sum, f) => sum + Number(f.builderFee ?? 0), 0);
+    return { total: mine.reduce((sum, f) => sum + Number(f.fee), 0) + builder, builder };
+  }
+
+  async builderApproved(user: `0x${string}`) {
+    if (!this.builder) return true;
+    const max = await this.info.maxBuilderFee({ user, builder: this.builder.address });
+    return max >= this.builder.feeTenthsBps;
+  }
+
+  async agentApproved(user: `0x${string}`, agent: `0x${string}`) {
+    const agents = await this.info.extraAgents({ user });
+    const now = Date.now();
+    return agents.some(
+      (a) => a.address.toLowerCase() === agent.toLowerCase() && (a.validUntil === null || a.validUntil > now),
+    );
+  }
+
+  async positionSize(user: `0x${string}`, coin: string) {
+    const dex = dexOf(coin);
+    const state = await this.info.clearinghouseState(dex ? { user, dex } : { user });
+    const p = state.assetPositions.find((a) => a.position.coin === coin);
+    return p ? Number(p.position.szi) : 0;
+  }
+
+  async freeMargin(user: `0x${string}`, coin: string) {
+    const dex = dexOf(coin);
+    const api = this.network === "mainnet" ? "https://api.hyperliquid.xyz/info" : "https://api.hyperliquid-testnet.xyz/info";
+    const post = (body: unknown) => fetch(api, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) }).then((r) => r.json() as Promise<unknown>);
+    const [state, mode, spot] = await Promise.all([
+      this.info.clearinghouseState(dex ? { user, dex } : { user }),
+      post({ type: "userAbstraction", user }).catch(() => null),
+      post({ type: "spotClearinghouseState", user }).catch(() => null) as Promise<{ tokenToAvailableAfterMaintenance?: [number, string][] } | null>,
+    ]);
+    const perp = Number(state.withdrawable);
+    // Unified and portfolio-margin accounts post spot USDC (token 0) as perp collateral,
+    // so their free margin sits on the spot side and the perp account reads 0.
+    if (mode === "unifiedAccount" || mode === "portfolioMargin") {
+      const usdc = spot?.tokenToAvailableAfterMaintenance?.find(([token]) => token === 0)?.[1];
+      return perp + Number(usdc ?? 0);
+    }
+    return perp;
+  }
+}
+
+export function makeExchange(network: Network, builder: Builder | null = null): Exchange {
+  return network === "paper" ? new PaperExchange(builder) : new HyperliquidExchange(network, builder);
+}
