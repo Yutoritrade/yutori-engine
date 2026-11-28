@@ -55,6 +55,12 @@ export interface Position {
   protocolFees?: number;
   /** Isolated margin is kept above the budget so Hyperliquid cannot liquidate before the floor. */
   marginGuard?: boolean;
+  /** A close that has started and not finished yet: every tick retries it, nothing resizes. */
+  closing?: CloseReason;
+  /** Hard Floor cover is off: the account added size beyond what the option can hold. */
+  coverVoid?: boolean;
+  /** A cover that failed to send, retried by the runner. */
+  coverOwed?: boolean;
 }
 
 /**
@@ -130,7 +136,10 @@ export interface OpenRequest {
 export function sizeOption(req: OpenRequest, mark: number, vol: number) {
   const strike = mark * req.moneyness;
   const premium = price(req.side, mark, strike, req.days / 365, vol);
-  return { strike, units: req.budget / premium, premium };
+  const units = req.budget / premium;
+  // A far out-of-the-money option can be worth almost nothing: its size would be absurd.
+  if (!Number.isFinite(units) || premium < mark * 1e-5) throw new Error("this strike is worth almost nothing at this length; pick one closer to the price");
+  return { strike, units, premium };
 }
 
 export function newPosition(

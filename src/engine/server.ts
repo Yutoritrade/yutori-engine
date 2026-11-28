@@ -15,6 +15,7 @@
 //   POST /admin/login  signed           returns a 12-hour session token
 //   GET  /admin/state  bearer           everything: positions, stats, chain, flags
 //   POST /admin/pause | /admin/close | /admin/close-all | /admin/drip | /admin/allow   bearer
+//   GET  /admin/backup                  everything on disk as one JSON (keys stay sealed)
 //   GET  /admin/token                   the token setup: current contracts, engine wallet and its gas
 //   POST /admin/token/check | /admin/token/set | /admin/token/price | /admin/token/clear   bearer
 
@@ -211,11 +212,15 @@ export function startServer(opts: {
     return value;
   };
 
+  /** The proxy's X-Real-IP when there is one; the first X-Forwarded-For entry can be anything the client sent. */
+  const clientIp = (req: IncomingMessage) =>
+    String(req.headers["x-real-ip"] ?? "").trim() || String(req.headers["x-forwarded-for"] ?? "").split(",")[0]?.trim() || req.socket.remoteAddress || "?";
+
   // Requests per client IP per minute; the site's own polling stays far below it.
   const RATE_PER_MIN = 240;
   const hits = new Map<string, { windowAt: number; n: number }>();
   const limited = (req: IncomingMessage) => {
-    const ip = String(req.headers["x-forwarded-for"] ?? "").split(",")[0]?.trim() || req.socket.remoteAddress || "?";
+    const ip = clientIp(req);
     const now = Date.now();
     const h = hits.get(ip);
     if (!h || now - h.windowAt >= 60_000) {
@@ -229,6 +234,22 @@ export function startServer(opts: {
 
   /** Wallets with an open request in flight: a second one waits its turn by being refused. */
   const opening = new Set<string>();
+
+  // New agent records per client IP per hour. Signing with a fresh key costs nothing, and every
+  // record is kept and rewritten to disk each tick, so an unbounded stream would bloat the state.
+  const AGENTS_PER_IP_HOUR = 10;
+  const agentHits = new Map<string, { windowAt: number; n: number }>();
+  const agentLimited = (req: IncomingMessage) => {
+    const ip = clientIp(req);
+    const now = Date.now();
+    const h = agentHits.get(ip);
+    if (!h || now - h.windowAt >= 3_600_000) {
+      agentHits.set(ip, { windowAt: now, n: 1 });
+      return false;
+    }
+    h.n += 1;
+    return h.n > AGENTS_PER_IP_HOUR;
+  };
 
   const signed = async <T>(action: string, body: unknown): Promise<Signed<T>> => {
     const req = body as Signed<T>;
@@ -359,9 +380,11 @@ export function startServer(opts: {
 
       // One position by id, for its shareable page. The id is a random UUID; the page shows
       // the trade and a shortened trader address, never the full one.
-      const one = /^\/positions\/([0-9a-f-]{36})$/.exec(url.pathname);
+      // The id may be shortened to its first 8+ characters (the link printed on a PnL card).
+      const one = /^\/positions\/([0-9a-f-]{8,36})$/.exec(url.pathname);
       if (req.method === "GET" && one) {
-        const p = store.positions((x) => x.id === one[1])[0];
+        const hits = store.positions((x) => x.id.startsWith(one[1]!));
+        const p = hits.length === 1 ? hits[0] : undefined;
         if (!p) return send(res, 404, { error: "no such position" }, origin);
         const anchors = store
           .anchors((a) => a.positions.includes(p.id))
@@ -419,6 +442,7 @@ export function startServer(opts: {
           if (!check.ok) return send(res, 401, { error: check.reason }, origin);
           if (r.user.toLowerCase() !== admin) return send(res, 403, { error: "not the admin wallet" }, origin);
           if (!store.takeNonce(r.user, r.nonce)) return send(res, 401, { error: "nonce already used" }, origin);
+          await store.save();
           const t = randomBytes(32).toString("hex");
           sessions.set(t, Date.now() + SESSION_MS);
           return send(res, 200, { data: { token: t, expiresAt: Date.now() + SESSION_MS } }, origin);
@@ -457,6 +481,19 @@ export function startServer(opts: {
               chain,
             },
           }, origin);
+        }
+
+        // A full backup of the engine's data, for the admin to keep off the server.
+        if (req.method === "GET" && url.pathname === "/admin/backup") {
+          const b = await store.backup();
+          res.writeHead(200, {
+            "content-type": "application/json",
+            "content-disposition": `attachment; filename="yutori-engine-${exchange.network}-${new Date(b.createdAt).toISOString().slice(0, 10)}.json"`,
+            "access-control-allow-origin": origin,
+            "access-control-allow-headers": "content-type, authorization",
+            "access-control-expose-headers": "content-disposition",
+          });
+          return res.end(JSON.stringify(b));
         }
 
         if (req.method === "GET" && url.pathname === "/admin/token") {
@@ -583,6 +620,7 @@ export function startServer(opts: {
         const r = await signed<Record<string, never>>("agent", body);
         let rec = store.agent(r.user);
         if (!rec) {
+          if (agentLimited(req)) return send(res, 429, { error: "too many new wallets from this connection; try again later" }, origin);
           const key = generatePrivateKey();
           rec = store.putAgent(r.user, privateKeyToAccount(key).address, key);
           await store.save();
@@ -601,6 +639,9 @@ export function startServer(opts: {
 
       if (url.pathname === "/positions") {
         const r = await signed<OpenPayload>("open", body);
+        if (feed && Date.now() - feed.lastAt > 30 * 60_000) {
+          return send(res, 503, { error: "the $YTR price feed is stale; new positions wait until it reads the pool again" }, origin);
+        }
         const who = r.user.toLowerCase();
         if (opening.has(who)) return send(res, 409, { error: "another open from this wallet is still in progress" }, origin);
         opening.add(who);

@@ -110,6 +110,8 @@ startServer({
     closeAllFile: `data/CLOSE-ALL-${network}`,
   },
 });
+// A stray rejection is logged, never fatal: open positions must keep being managed.
+process.on("unhandledRejection", (e) => console.error(`[engine] unhandled: ${(e as Error)?.message ?? String(e)}`));
 runner.start();
 // Creator fees: move what has streamed from the reserve to stakers, on a timer.
 {

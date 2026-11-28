@@ -4,6 +4,7 @@
 // `engine` and which can do nothing else with anyone's tokens.
 
 import { readFileSync } from "node:fs";
+import { serial } from "./signer.js";
 import { createPublicClient, createWalletClient, defineChain, encodeAbiParameters, formatEther, http, keccak256, parseAbi, parseEther, toHex, type Hex } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 
@@ -393,7 +394,12 @@ export class TokenChain {
     };
   }
 
-  private async send(address: `0x${string}`, abi: typeof VAULT_ABI | typeof FUEL_ABI | typeof STREAM_ABI, functionName: string, args: readonly unknown[]) {
+  private send(address: `0x${string}`, abi: typeof VAULT_ABI | typeof FUEL_ABI | typeof STREAM_ABI, functionName: string, args: readonly unknown[]) {
+    // One transaction at a time from the engine's wallet, mined before the next (see signer.ts).
+    return serial(this.writer.account.address, () => this.sendNow(address, abi, functionName, args));
+  }
+
+  private async sendNow(address: `0x${string}`, abi: typeof VAULT_ABI | typeof FUEL_ABI | typeof STREAM_ABI, functionName: string, args: readonly unknown[]) {
     const { request } = await this.reader.simulateContract({
       address,
       abi,
@@ -402,7 +408,10 @@ export class TokenChain {
       account: this.writer.account,
     });
     const hash = await this.writer.writeContract(request as never);
-    const receipt = await this.reader.waitForTransactionReceipt({ hash });
+    const receipt = await this.reader.waitForTransactionReceipt({ hash, timeout: 90_000 }).catch((e: Error) => {
+      // Sent, but no receipt yet: it may still mine. Callers must not send the same charge again.
+      throw Object.assign(new Error(`${functionName} sent in ${hash}, receipt not seen: ${e.message.split("\n")[0]}`), { sentHash: hash });
+    });
     if (receipt.status !== "success") throw new Error(`${functionName} reverted in ${hash}`);
     return hash;
   }

@@ -5,7 +5,7 @@
 //   - no snapshot (API down, stale data): no trades this tick, logged;
 //   - a coin missing from the snapshot: that position is skipped and flagged;
 //   - a failed trade: counted; after MAX_ERRORS in a row the position is closed;
-//   - a close that fails keeps being retried every tick until it fills.
+//   - a close that fails or fills partly is retried every tick until it fills, whatever its reason.
 
 import { randomUUID } from "node:crypto";
 import { existsSync, unlinkSync } from "node:fs";
@@ -21,6 +21,8 @@ export const MAX_ERRORS = 5;
 
 /** The fuel tank's custom error, by name or by its selector. */
 const isOutOfFuel = (e: unknown) => /NotEnoughFuel|0x15993633/.test(String((e as Error)?.message ?? e));
+/** A transaction that went out but whose receipt was not seen: it may have mined, so never resend it. */
+const sentHash = (e: unknown) => (e as { sentHash?: string })?.sentHash ?? null;
 
 /**
  * Take a size the account reached outside the engine (a manual trade, a liquidation) as if it
@@ -130,7 +132,11 @@ export class Runner {
     const token = this.opts.token;
     if (token && pos.hardFloor) {
       const premium = premiumTokens(pos.budget, token.priceUsd);
-      const tx = await token.payPremium(pos.user, premium, pos.id);
+      const tx = await token.payPremium(pos.user, premium, pos.id).catch((e: unknown) => {
+        const h = sentHash(e);
+        if (!h) throw e;
+        return `${h}, receipt not seen yet`;
+      });
       pos.premiumPaid = premium;
       note(pos, { t: now, kind: "note", text: `Hard Floor premium ${premium.toFixed(4)} $YTR to the staking pool (${tx})` });
     }
@@ -172,7 +178,11 @@ export class Runner {
     if (this.busy) return;
     this.busy = true;
     try {
-      await this.exclusive(() => this.tickOnce());
+      await this.exclusive(async () => {
+        await this.tickOnce();
+        await this.retryCovers(Date.now());
+        await this.anchor().catch((e) => this.log(`anchor failed: ${(e as Error).message}`));
+      });
     } finally {
       this.busy = false;
     }
@@ -180,7 +190,6 @@ export class Runner {
 
   private async tickOnce() {
     {
-      await this.anchor().catch((e) => this.log(`anchor failed: ${(e as Error).message}`));
       const open = this.store.positions((p) => p.status === "open");
       if (open.length === 0) return;
       let snap;
@@ -204,7 +213,6 @@ export class Runner {
         this.lastReconcileAt = now;
         await this.reconcile(open, now);
       }
-      if (this.opts.token) await this.chargeFuel(open, now);
       for (const pos of open) {
         if (pos.status !== "open") continue;
         const mark = snap.marks.get(pos.coin);
@@ -215,6 +223,10 @@ export class Runner {
         await this.step(pos, mark, snap.funding.get(pos.coin) ?? 0, now);
       }
       await this.store.save();
+      if (this.opts.token) {
+        await this.chargeFuel(open, Date.now());
+        await this.store.save();
+      }
     }
   }
 
@@ -239,6 +251,12 @@ export class Runner {
       if (Math.abs(actual - pos.held) > Math.max(1e-9, Math.abs(pos.units) * 0.01)) {
         note(pos, { t: now, kind: "error", text: `account holds ${actual}, engine expected ${pos.held.toPrecision(6)}; taking the account's size` });
         this.log(`${pos.id} ${pos.coin} out of sync: account ${actual}, engine ${pos.held}`);
+        // An option never holds more than its own size. Size added on top is the trader's own
+        // trade: the pool does not cover its losses.
+        if (pos.hardFloor && !pos.coverVoid && Math.abs(actual) > Math.abs(pos.units) * 1.1) {
+          pos.coverVoid = true;
+          note(pos, { t: now, kind: "error", text: "size added by hand beyond the option's; Hard Floor cover is off for this position" });
+        }
         bookOutside(pos, actual, pos.lastMark);
       }
       await this.guardMargin(pos, pos.lastMark, now);
@@ -273,6 +291,7 @@ export class Runner {
   private async chargeFuel(open: Position[], now: number) {
     const token = this.opts.token!;
     for (const pos of open) {
+      if (pos.status !== "open") continue;
       const since = pos.fuelPaidUntil ?? pos.openedAt;
       const hours = Math.floor((now - since) / 3_600_000);
       if (hours < 1) continue;
@@ -284,7 +303,12 @@ export class Runner {
         note(pos, { t: now, kind: "note", text: `fuel: burned ${tokens.toFixed(4)} $YTR for ${hours}h` });
       } catch (e) {
         const msg = (e as Error).message.split("\n")[0] ?? "";
-        if (isOutOfFuel(e)) {
+        if (sentHash(e)) {
+          // It may have mined: count it, rather than burn the same hours twice.
+          pos.fuelPaidUntil = since + hours * 3_600_000;
+          pos.fuelBurned = (pos.fuelBurned ?? 0) + tokens;
+          note(pos, { t: now, kind: "note", text: `fuel: ${msg}` });
+        } else if (isOutOfFuel(e)) {
           note(pos, { t: now, kind: "error", text: `fuel ran out (${msg}); closing` });
           await this.closeOut(pos, pos.lastMark, "fuel", now);
         } else if (now - (this.fuelRetryNoted.get(pos.id) ?? 0) > 600_000) {
@@ -301,6 +325,7 @@ export class Runner {
     accrueFunding(pos, mark, fundingRate, (now - pos.lastTick) / 3_600_000);
     pos.lastMark = mark;
     pos.lastTick = now;
+    if (pos.closing) return this.closeOut(pos, mark, pos.closing, now);
     const d = decide(pos, mark, now, this.opts.rules ?? DEFAULT_RULES);
     if (d.kind === "close") return this.closeOut(pos, mark, d.reason, now);
     if (d.kind === "hold") return;
@@ -311,14 +336,19 @@ export class Runner {
   }
 
   private async closeOut(pos: Position, mark: number, reason: NonNullable<Position["closeReason"]>, now: number) {
+    if (pos.status !== "open") return;
     if (pos.held !== 0) {
-      const ok = await this.trade(pos, -pos.held, mark, true, now, `close (${reason})`);
-      if (!ok || Math.abs(pos.held) > 1e-12) {
-        // Partially filled or failed: stay open and try again next tick.
+      const filled = await this.trade(pos, -pos.held, mark, true, now, `close (${reason})`);
+      // Less than one lot left, which no order can send and no account can hold: float dust.
+      if (filled === 0 && pos.held !== 0) bookOutside(pos, 0, mark);
+      if (filled === null || Math.abs(pos.held) > 1e-12) {
+        // Partially filled or failed: stay open and finish this close next tick.
+        pos.closing = reason;
         note(pos, { t: now, kind: "note", text: `close (${reason}) not complete, held ${pos.held}; retrying` });
         return;
       }
     }
+    pos.closing = undefined;
     pos.status = "closed";
     this.closedSinceAnchor = true;
     pos.closeReason = reason;
@@ -331,36 +361,54 @@ export class Runner {
   /** Hard Floor: if a gap carried the loss past the budget, the staking pool pays the difference. */
   private async payCover(pos: Position, mark: number, now: number) {
     const token = this.opts.token;
-    if (!token || !pos.hardFloor) return;
+    if (!token || !pos.hardFloor || pos.coverVoid || pos.covered) return;
     const over = overshootUsd(equity(pos, mark), pos.budget);
     if (over <= 0) return;
     const tokens = over / token.priceUsd;
     try {
-      const tx = await token.cover(pos.user, tokens, pos.id);
+      const tx = await token.cover(pos.user, tokens, pos.id).catch((e: unknown) => {
+        const h = sentHash(e);
+        if (!h) throw e;
+        return `${h}, receipt not seen yet`;
+      });
       pos.covered = tokens;
+      pos.coverOwed = undefined;
       note(pos, { t: now, kind: "note", text: `Hard Floor: pool paid back $${over.toFixed(2)} (${tokens.toFixed(4)} $YTR) past the floor (${tx})` });
     } catch (e) {
-      note(pos, { t: now, kind: "error", text: `Hard Floor cover of $${over.toFixed(2)} failed: ${(e as Error).message.split("\n")[0]}` });
+      if (!pos.coverOwed) note(pos, { t: now, kind: "error", text: `Hard Floor cover of $${over.toFixed(2)} failed, will retry: ${(e as Error).message.split("\n")[0]}` });
+      pos.coverOwed = true;
     }
   }
 
-  private async trade(pos: Position, size: number, mark: number, reduceOnly: boolean, now: number, why: string): Promise<boolean> {
+  /** Covers that failed to send are retried, at the price the position closed at. */
+  private async retryCovers(now: number) {
+    const owed = this.store.positions((p) => p.status === "closed" && p.coverOwed === true);
+    for (const pos of owed) await this.payCover(pos, pos.lastMark, now);
+    if (owed.length) await this.store.save();
+  }
+
+  /** The filled size, or null if the order failed. */
+  private async trade(pos: Position, size: number, mark: number, reduceOnly: boolean, now: number, why: string): Promise<number | null> {
     try {
       const fill = await this.exchange.execute(
         { user: pos.user, coin: pos.coin, size, mark, reduceOnly },
         this.exchange.network === "paper" ? null : this.store.agentKey(pos.user),
       );
-      if (fill.size !== 0) applyFill(pos, fill.size, fill.price, fill.fee);
+      if (fill.size !== 0) {
+        applyFill(pos, fill.size, fill.price, fill.fee);
+        // Fills are whole lots; summing floats drifts (0.3 - 0.1 = 0.19999999999999998).
+        pos.held = Math.round(pos.held * 1e9) / 1e9;
+      }
       pos.protocolFees = (pos.protocolFees ?? 0) + (fill.protocolFee ?? 0);
       pos.errors = 0;
       note(pos, { t: now, kind: "resize", text: `${why}: filled ${fill.size.toPrecision(4)} at ${fill.price.toPrecision(6)}` });
-      return true;
+      return fill.size;
     } catch (e) {
       pos.errors += 1;
       note(pos, { t: now, kind: "error", text: `${why} failed: ${(e as Error).message}` });
       this.log(`${pos.id} ${why} failed (${pos.errors}): ${(e as Error).message}`);
       if (pos.errors >= MAX_ERRORS && !reduceOnly) await this.closeOut(pos, mark, "error", now);
-      return false;
+      return null;
     }
   }
 }

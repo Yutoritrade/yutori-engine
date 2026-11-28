@@ -88,7 +88,7 @@ export class Store {
   /** Serialised writes, so two ticks never interleave on the file. */
   save(): Promise<void> {
     const snapshot = JSON.stringify(this.state);
-    this.writing = this.writing.then(async () => {
+    this.writing = this.writing.catch(() => undefined).then(async () => {
       await mkdir(dirname(this.path), { recursive: true });
       const tmp = `${this.path}.tmp`;
       await writeFile(tmp, snapshot);
@@ -130,6 +130,21 @@ export class Store {
     const path = join(dirname(this.path), "anchors", `${rec.hash}.json`);
     await mkdir(dirname(path), { recursive: true });
     await writeFile(path, batchJson);
+  }
+
+  /**
+   * Everything the engine keeps, in one JSON: the state (agent keys stay sealed under
+   * ENGINE_SECRET, so the backup is useless without it) and every anchored batch.
+   */
+  async backup(): Promise<{ v: 1; createdAt: number; state: unknown; batches: Record<string, string> }> {
+    await this.save();
+    const state = JSON.parse(await readFile(this.path, "utf8")) as unknown;
+    const batches: Record<string, string> = {};
+    for (const a of this.state.anchors) {
+      const b = await this.readBatch(a.hash);
+      if (b) batches[a.hash] = b;
+    }
+    return { v: 1, createdAt: Date.now(), state, batches };
   }
 
   async readBatch(hash: string): Promise<string | null> {

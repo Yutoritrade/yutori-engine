@@ -11,6 +11,7 @@
 // still builds and stores batches ("dry"), it just sends nothing.
 
 import { createPublicClient, createWalletClient, defineChain, http, keccak256, toHex, type Hex } from "viem";
+import { serial } from "./signer.js";
 import { privateKeyToAccount } from "viem/accounts";
 import type { LogEntry, Position } from "./position.js";
 
@@ -109,7 +110,13 @@ export class Anchorer {
     };
     if (!this.wallet) return { ...base, tx: null, status: "dry" };
     try {
-      const tx = await this.wallet.sendTransaction({ to: this.wallet.account.address, value: 0n, data: anchorData(hash) });
+      const wallet = this.wallet;
+      // Same queue as the token transactions from this wallet, and mined before the next one goes.
+      const tx = await serial(wallet.account.address, async () => {
+        const sent = await wallet.sendTransaction({ to: wallet.account.address, value: 0n, data: anchorData(hash) });
+        await this.reader.waitForTransactionReceipt({ hash: sent, timeout: 90_000 }).catch(() => undefined);
+        return sent;
+      });
       return { ...base, tx, status: "sent" };
     } catch (e) {
       return { ...base, tx: null, status: "failed", error: (e as Error).message.split("\n")[0] };

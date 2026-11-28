@@ -93,7 +93,8 @@ async function snapshotFrom(info: InfoClient): Promise<MarketSnapshot> {
       if (!ctx || asset.isDelisted) return;
       const mark = Number(ctx.markPx);
       if (Number.isFinite(mark) && mark > 0) marks.set(asset.name, mark);
-      funding.set(asset.name, Number(ctx.funding));
+      const rate = Number(ctx.funding);
+      if (Number.isFinite(rate)) funding.set(asset.name, rate);
     });
   }
   return { marks, funding };
@@ -183,7 +184,7 @@ export function roundPrice(px: number, szDecimals: number): string {
 /** Sizes are rounded toward zero, so the engine never trades more than it decided. */
 export function roundSize(size: number, szDecimals: number): number {
   const f = 10 ** szDecimals;
-  return Math.trunc(size * f) / f;
+  return Math.trunc(size * f + 1e-6) / f;
 }
 
 export class HyperliquidExchange implements Exchange {

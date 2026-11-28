@@ -226,5 +226,5 @@ describe("one thing at a time", () => {
     await runner.tick();
     expect(ex.trades.length).toBe(1); // the initial hedge, once
     expect(ex.account).toBeCloseTo(pos.held, 9);
-  });
+  }, 30_000); // the open prices from live volatility
 });

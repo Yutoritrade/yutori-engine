@@ -53,6 +53,17 @@ describe("engine API guards", () => {
     expect(store.positions((p) => p.user === wallet.address).length).toBe(1);
   }, 30_000);
 
+  it("caps how many new agent wallets one connection can create", async () => {
+    let last = 0;
+    for (let i = 0; i < 12; i++) {
+      const w = privateKeyToAccount(generatePrivateKey()); // throwaway test keys
+      const nonce = Date.now() + i;
+      const signature = await w.signMessage({ message: requestText("agent", w.address, {}, nonce) });
+      last = (await fetch(`${base()}/agent`, { method: "POST", headers: { "x-forwarded-for": "198.51.100.9" }, body: JSON.stringify({ user: w.address, payload: {}, nonce, signature }) })).status;
+    }
+    expect(last).toBe(429);
+  });
+
   it("rate-limits a single client", async () => {
     let last = 0;
     for (let i = 0; i < 260; i++) last = (await fetch(`${base()}/health`, { headers: { "x-forwarded-for": "203.0.113.7" } })).status;
