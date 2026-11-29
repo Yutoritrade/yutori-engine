@@ -5,6 +5,7 @@
 //                       charged by Hyperliquid itself, and books the exact fees
 //                       from the account's fills.
 
+import { randomBytes } from "node:crypto";
 import { ExchangeClient, HttpTransport, InfoClient } from "@nktkas/hyperliquid";
 import { SymbolConverter } from "@nktkas/hyperliquid/utils";
 import { privateKeyToAccount } from "viem/accounts";
@@ -43,6 +44,20 @@ export interface AssetInfo {
   isolatedOnly: boolean;
 }
 
+export interface StopFills {
+  /** Still on the book, untriggered. */
+  resting: boolean;
+  filled: number;
+  avgPx: number;
+  fee: number;
+}
+
+/** One coin on an account: its signed size and, for an isolated position, the margin behind it. */
+export interface AccountPosition {
+  size: number;
+  isolatedMargin: number | null;
+}
+
 export interface Exchange {
   readonly network: Network;
   snapshot(): Promise<MarketSnapshot>;
@@ -58,6 +73,31 @@ export interface Exchange {
   positionSize(user: `0x${string}`, coin: string): Promise<number | null>;
   /** Live: margin behind the user's isolated position in this coin (null if none, cross, or paper). */
   isolatedMargin(user: `0x${string}`, coin: string): Promise<number | null>;
+  /**
+   * Live, optional: every coin in `coins` on the user's account, read once per dex. A coin the
+   * account does not hold is in the map with size 0. Without it the engine reads coin by coin.
+   */
+  accountPositions?(user: `0x${string}`, coins: string[]): Promise<Map<string, AccountPosition>>;
+  /**
+   * Live, optional: place or move the position's backstop, a reduce-only stop-market order that
+   * Hyperliquid triggers at `triggerPx` whether or not the engine is running. `existing` is the
+   * order to move; the client order id in effect afterwards is returned.
+   */
+  syncStop?(
+    user: `0x${string}`,
+    coin: string,
+    stop: { existing?: `0x${string}`; isBuy: boolean; size: number; triggerPx: number },
+    agentKey: `0x${string}` | null,
+  ): Promise<`0x${string}`>;
+  /** Live, optional: take the backstop off the book (the option closed). */
+  cancelStop?(user: `0x${string}`, coin: string, cloid: `0x${string}`, agentKey: `0x${string}` | null): Promise<void>;
+  /**
+   * Live, optional: what became of a backstop: still resting, or how much of it filled, at what
+   * average price and for what fees (exchange plus builder), from the account's own fills.
+   */
+  stopFills?(user: `0x${string}`, coin: string, cloid: `0x${string}`, since: number): Promise<StopFills>;
+  /** Live, optional: take every reduce-only stop on this coin off the account (left from an earlier option). */
+  cancelStaleStops?(user: `0x${string}`, coin: string, agentKey: `0x${string}` | null): Promise<number>;
   /** Live: move `usd` of free USDC into the isolated position's margin. Paper: nothing. */
   addMargin(user: `0x${string}`, coin: string, usd: number, long: boolean, agentKey: `0x${string}` | null): Promise<void>;
   /** Live with a builder code: has the user approved at least our fee? Otherwise true. */
@@ -86,7 +126,10 @@ const DEXES = ["", "xyz"] as const;
 async function snapshotFrom(info: InfoClient): Promise<MarketSnapshot> {
   const marks = new Map<string, number>();
   const funding = new Map<string, number>();
-  const all = await Promise.all(DEXES.map((dex) => info.metaAndAssetCtxs(dex ? { dex } : undefined)));
+  // One dex failing leaves the other's positions running: their coins are simply missing this tick.
+  const settled = await Promise.allSettled(DEXES.map((dex) => info.metaAndAssetCtxs(dex ? { dex } : undefined)));
+  const all = settled.flatMap((r) => (r.status === "fulfilled" ? [r.value] : []));
+  if (all.length === 0) throw (settled[0] as PromiseRejectedResult).reason;
   for (const [meta, ctxs] of all) {
     meta.universe.forEach((asset, i) => {
       const ctx = ctxs[i];
@@ -269,9 +312,13 @@ export class HyperliquidExchange implements Exchange {
     };
   }
 
+  private feeReads = 0;
   /** Exchange and builder fee actually charged on one order, from the account's fills. */
   private async feesFor(user: `0x${string}`, oid: number): Promise<{ total: number; builder: number } | null> {
-    const fills = await this.info.userFillsByTime({ user, startTime: Date.now() - 5 * 60_000 });
+    // A few reads at a time; past that the estimate is used, which is what a failed read gives too.
+    if (this.feeReads >= 4) return null;
+    this.feeReads++;
+    const fills = await this.info.userFillsByTime({ user, startTime: Date.now() - 5 * 60_000 }).finally(() => this.feeReads--);
     const mine = fills.filter((f) => f.oid === oid);
     if (mine.length === 0) return null;
     const builder = mine.reduce((sum, f) => sum + Number(f.builderFee ?? 0), 0);
@@ -299,6 +346,108 @@ export class HyperliquidExchange implements Exchange {
     return p ? Number(p.position.szi) : 0;
   }
 
+  async accountPositions(user: `0x${string}`, coins: string[]) {
+    const out = new Map<string, AccountPosition>();
+    const dexes = [...new Set(coins.map(dexOf))];
+    const states = await Promise.all(dexes.map((dex) => this.info.clearinghouseState(dex ? { user, dex } : { user })));
+    for (const coin of coins) out.set(coin, { size: 0, isolatedMargin: null });
+    for (const state of states)
+      for (const a of state.assetPositions) {
+        if (!out.has(a.position.coin)) continue;
+        out.set(a.position.coin, {
+          size: Number(a.position.szi),
+          isolatedMargin: a.position.leverage.type === "isolated" ? Number(a.position.marginUsed) : null,
+        });
+      }
+    return out;
+  }
+
+  async syncStop(
+    user: `0x${string}`,
+    coin: string,
+    stop: { existing?: `0x${string}`; isBuy: boolean; size: number; triggerPx: number },
+    agentKey: `0x${string}` | null,
+  ): Promise<`0x${string}`> {
+    if (!agentKey) throw new Error("no agent key for this user");
+    const m = (await this.assets()).get(coin);
+    if (!m) throw new Error(`unknown coin ${coin}`);
+    const size = roundSize(stop.size, m.szDecimals);
+    if (size === 0) throw new Error("backstop size below one lot");
+    const order = (cloid: `0x${string}`) => ({
+      a: m.asset,
+      b: stop.isBuy,
+      // A stop-market fills at the market; the limit only bounds how far it may go (10%).
+      p: roundPrice(stop.triggerPx * (stop.isBuy ? 1.1 : 0.9), m.szDecimals),
+      s: String(size),
+      r: true,
+      t: { trigger: { isMarket: true, triggerPx: roundPrice(stop.triggerPx, m.szDecimals), tpsl: "sl" as const } },
+      c: cloid,
+    });
+    const client = this.client(agentKey);
+    if (stop.existing) {
+      try {
+        await client.modify({ oid: stop.existing, order: order(stop.existing) });
+        return stop.existing;
+      } catch (e) {
+        // A fresh stop only once the old one is surely off the book: otherwise two would rest.
+        const st = await this.info.orderStatus({ user, oid: stop.existing }).catch(() => null);
+        if (!st) throw e;
+        if (st.status === "order") {
+          if (st.order.status === "open") throw e; // still resting: retry the move next tick
+          if (st.order.status === "filled" || st.order.status === "triggered") throw new Error("backstop fired");
+        }
+        // Cancelled or rejected (or unknown to the exchange): place a new one below.
+      }
+    }
+    const cloid = `0x${randomBytes(16).toString("hex")}` as `0x${string}`;
+    const res = await client.order({
+      orders: [order(cloid)],
+      grouping: "na",
+      ...(this.builder ? { builder: { b: this.builder.address, f: this.builder.feeTenthsBps } } : {}),
+    });
+    const status = res.response.data.statuses[0];
+    if (status && typeof status === "object" && "error" in status) throw new Error(`backstop refused: ${String((status as { error: unknown }).error)}`);
+    return cloid;
+  }
+
+  async cancelStop(user: `0x${string}`, coin: string, cloid: `0x${string}`, agentKey: `0x${string}` | null) {
+    if (!agentKey) throw new Error("no agent key for this user");
+    const m = (await this.assets()).get(coin);
+    if (!m) throw new Error(`unknown coin ${coin}`);
+    await this.client(agentKey).cancelByCloid({ cancels: [{ asset: m.asset, cloid }] });
+  }
+
+  async stopFills(user: `0x${string}`, coin: string, cloid: `0x${string}`, since: number): Promise<StopFills> {
+    const st = await this.info.orderStatus({ user, oid: cloid });
+    if (st.status !== "order") return { resting: false, filled: 0, avgPx: 0, fee: 0 };
+    const status = st.order.status;
+    const oid = st.order.order.oid;
+    const fills = await this.info.userFillsByTime({ user, startTime: since });
+    let mine = fills.filter((f) => f.oid === oid && f.coin === coin);
+    // A triggered stop can fill through a child order: then take the fills on this coin, on the
+    // stop's side, from the moment it triggered.
+    if (mine.length === 0 && (status === "filled" || status === "triggered")) {
+      const side = st.order.order.side;
+      mine = fills.filter((f) => f.coin === coin && f.side === side && f.time >= st.order.statusTimestamp - 2_000 && f.time <= st.order.statusTimestamp + 60_000);
+    }
+    const filled = mine.reduce((n, f) => n + Number(f.sz), 0);
+    const notional = mine.reduce((n, f) => n + Number(f.sz) * Number(f.px), 0);
+    const fee = mine.reduce((n, f) => n + Number(f.fee) + Number(f.builderFee ?? 0), 0);
+    return { resting: status === "open", filled, avgPx: filled > 0 ? notional / filled : 0, fee };
+  }
+
+  async cancelStaleStops(user: `0x${string}`, coin: string, agentKey: `0x${string}` | null) {
+    if (!agentKey) throw new Error("no agent key for this user");
+    const m = (await this.assets()).get(coin);
+    if (!m) throw new Error(`unknown coin ${coin}`);
+    const dex = dexOf(coin);
+    const open = await this.info.frontendOpenOrders(dex ? { user, dex } : { user });
+    const stale = open.filter((o) => o.coin === coin && o.isTrigger && o.reduceOnly);
+    if (stale.length === 0) return 0;
+    await this.client(agentKey).cancel({ cancels: stale.map((o) => ({ a: m.asset, o: o.oid })) });
+    return stale.length;
+  }
+
   async isolatedMargin(user: `0x${string}`, coin: string) {
     const dex = dexOf(coin);
     const state = await this.info.clearinghouseState(dex ? { user, dex } : { user });
@@ -317,7 +466,7 @@ export class HyperliquidExchange implements Exchange {
   async freeMargin(user: `0x${string}`, coin: string) {
     const dex = dexOf(coin);
     const api = this.network === "mainnet" ? "https://api.hyperliquid.xyz/info" : "https://api.hyperliquid-testnet.xyz/info";
-    const post = (body: unknown) => fetch(api, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) }).then((r) => r.json() as Promise<unknown>);
+    const post = (body: unknown) => fetch(api, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body), signal: AbortSignal.timeout(10_000) }).then((r) => r.json() as Promise<unknown>);
     const [state, mode, spot] = await Promise.all([
       this.info.clearinghouseState(dex ? { user, dex } : { user }),
       post({ type: "userAbstraction", user }).catch(() => null),

@@ -20,10 +20,11 @@ describe("tokenomics", () => {
 
   it("raises the tier with the stake", () => {
     expect(tierFor(0).name).toBe("open");
-    expect(tierFor(0).allMarkets).toBe(false);
-    expect(tierFor(100).name).toBe("staker");
-    expect(tierFor(999).realizedMarkup).toBe(1.15);
-    expect(tierFor(1000).name).toBe("core");
+    expect(tierFor(0).allMarkets).toBe(true); // every market is open to everyone
+    expect(tierFor(9).name).toBe("open");
+    expect(tierFor(10).name).toBe("staker");
+    expect(tierFor(99).realizedMarkup).toBe(1.15);
+    expect(tierFor(100).name).toBe("core");
     expect(tierFor(5000).budgetMultiplier).toBe(5);
   });
 

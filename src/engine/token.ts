@@ -5,7 +5,7 @@
 
 import { readFileSync } from "node:fs";
 import { serial } from "./signer.js";
-import { createPublicClient, createWalletClient, defineChain, encodeAbiParameters, formatEther, http, keccak256, parseAbi, parseEther, toHex, type Hex } from "viem";
+import { createPublicClient, createWalletClient, decodeEventLog, defineChain, encodeAbiParameters, encodeFunctionData, formatEther, http, keccak256, parseAbi, parseEther, toHex, type Hex } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 
 const VAULT_ABI = parseAbi([
@@ -20,6 +20,15 @@ const VAULT_ABI = parseAbi([
   "function totalClaimed() view returns (uint256)",
   "function cover(address to, uint256 assets, bytes32 ref) returns (uint256)",
 ]);
+/** The cover guard (YutoriCoverGuard): the vault's engine when the owner puts a daily cover limit in front of it. */
+const GUARD_ABI = parseAbi([
+  "function cover(address to, uint256 assets, bytes32 ref) returns (uint256)",
+  "function vault() view returns (address)",
+  "function engine() view returns (address)",
+]);
+const ENGINE_OF = parseAbi(["function engine() view returns (address)"]);
+const COVERED_EVENT = parseAbi(["event Covered(address indexed to, uint256 requested, uint256 paid, bytes32 indexed ref)"]);
+
 const FUEL_ABI = parseAbi([
   "function fuelOf(address) view returns (uint256)",
   "function totalBurned() view returns (uint256)",
@@ -394,12 +403,55 @@ export class TokenChain {
     };
   }
 
-  private send(address: `0x${string}`, abi: typeof VAULT_ABI | typeof FUEL_ABI | typeof STREAM_ABI, functionName: string, args: readonly unknown[]) {
+  private send(address: `0x${string}`, abi: typeof VAULT_ABI | typeof FUEL_ABI | typeof STREAM_ABI | typeof GUARD_ABI, functionName: string, args: readonly unknown[]) {
     // One transaction at a time from the engine's wallet, mined before the next (see signer.ts).
     return serial(this.writer.account.address, () => this.sendNow(address, abi, functionName, args));
   }
 
-  private async sendNow(address: `0x${string}`, abi: typeof VAULT_ABI | typeof FUEL_ABI | typeof STREAM_ABI, functionName: string, args: readonly unknown[]) {
+  /**
+   * Sign first, then broadcast: the hash is known before anything leaves, and a broadcast that
+   * errors is retried with the very same bytes, which can never run twice. If it still fails, the
+   * node is asked whether it has the transaction: if it does (or cannot say), the error carries
+   * `sentHash` and callers treat it as possibly done; if it does not, nothing went out and the
+   * error is a plain one that is safe to retry.
+   */
+  private async signAndSend(request: unknown, nonce?: number): Promise<`0x${string}`> {
+    // simulateContract hands back a contract call (address, abi, function, args): turn it into the
+    // plain transaction it stands for before preparing and signing it.
+    const call = request as { address: `0x${string}`; abi: readonly unknown[]; functionName: string; args?: readonly unknown[]; gas?: bigint };
+    const prepared = await this.writer.prepareTransactionRequest({
+      account: this.writer.account,
+      chain: this.chain,
+      to: call.address,
+      data: encodeFunctionData({ abi: call.abi, functionName: call.functionName, args: call.args ?? [] } as Parameters<typeof encodeFunctionData>[0]),
+      value: 0n,
+      ...(call.gas ? { gas: call.gas } : {}),
+      ...(nonce === undefined ? {} : { nonce }),
+    } as never);
+    const raw = await this.writer.signTransaction(prepared as never);
+    const hash = keccak256(raw);
+    let last: unknown;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        await this.writer.sendRawTransaction({ serializedTransaction: raw });
+        return hash;
+      } catch (e) {
+        last = e;
+        // The node already has these exact bytes: an earlier attempt got through.
+        if (/already known|known transaction/i.test(String((e as Error)?.message))) return hash;
+        await new Promise((r) => setTimeout(r, 300 * (attempt + 1)));
+      }
+    }
+    const seen = await this.reader.getTransaction({ hash }).then(
+      () => true,
+      (e: Error) => (/not found|could not be found/i.test(e.message) ? false : null),
+    );
+    const msg = String((last as Error)?.message ?? last).split("\n")[0];
+    if (seen === false) throw new Error(`sending ${hash} failed, not sent: ${msg}`);
+    throw Object.assign(new Error(`${hash} may have been sent: ${msg}`), { sentHash: hash });
+  }
+
+  private async sendNow(address: `0x${string}`, abi: typeof VAULT_ABI | typeof FUEL_ABI | typeof STREAM_ABI | typeof GUARD_ABI, functionName: string, args: readonly unknown[]) {
     const { request } = await this.reader.simulateContract({
       address,
       abi,
@@ -407,7 +459,7 @@ export class TokenChain {
       args: args as never,
       account: this.writer.account,
     });
-    const hash = await this.writer.writeContract(request as never);
+    const hash = await this.signAndSend(request);
     const receipt = await this.reader.waitForTransactionReceipt({ hash, timeout: 90_000 }).catch((e: Error) => {
       // Sent, but no receipt yet: it may still mine. Callers must not send the same charge again.
       throw Object.assign(new Error(`${functionName} sent in ${hash}, receipt not seen: ${e.message.split("\n")[0]}`), { sentHash: hash });
@@ -416,7 +468,58 @@ export class TokenChain {
     return hash;
   }
 
-  burnFuel(user: `0x${string}`, tokens: number, positionId: string) {
+  /**
+   * Many fuel charges in one go, still one queue slot of the engine's wallet: each is simulated
+   * (a trader out of fuel fails here, before anything is sent), sent with the next nonce, and only
+   * then are all receipts awaited together. Results come back in order: a hash, or the error,
+   * which carries `sentHash` when the charge went out but its receipt was not seen.
+   */
+  burnFuelMany(items: { user: `0x${string}`; tokens: number; positionId: string }[]): Promise<{ hash?: string; error?: unknown }[]> {
+    return serial(this.writer.account.address, async () => {
+      const results: { hash?: string; error?: unknown }[] = items.map(() => ({ error: new Error("not sent this tick") }));
+      const sent: { i: number; hash: `0x${string}` }[] = [];
+      let nonce = await this.reader.getTransactionCount({ address: this.writer.account.address, blockTag: "pending" });
+      for (let i = 0; i < items.length; i++) {
+        const it = items[i]!;
+        let request;
+        try {
+          ({ request } = await this.reader.simulateContract({
+            address: this.deployment.fuel,
+            abi: FUEL_ABI,
+            functionName: "burnFuel" as never,
+            args: [it.user, toWei(it.tokens), refFor(it.positionId)] as never,
+            account: this.writer.account,
+          }));
+        } catch (e) {
+          results[i] = { error: e };
+          continue;
+        }
+        // Signed before it is sent (signAndSend): a charge whose send errored and may have gone out
+        // is counted, never burned twice; one the node never got is retried next tick.
+        try {
+          const hash = await this.signAndSend(request, nonce);
+          nonce += 1;
+          sent.push({ i, hash });
+        } catch (e) {
+          results[i] = { error: e };
+          // Nothing after it is sent with a guessed nonce.
+          break;
+        }
+      }
+      if (sent.length === 0) return results;
+      // The nonces follow each other, so once the last is mined every earlier one is too: one wait,
+      // then each receipt is read.
+      await this.reader.waitForTransactionReceipt({ hash: sent.at(-1)!.hash, timeout: 90_000 }).catch(() => undefined);
+      for (const { i, hash } of sent) {
+        const receipt = await this.reader.getTransactionReceipt({ hash }).catch(() => null);
+        if (receipt) results[i] = receipt.status === "success" ? { hash } : { error: new Error(`burnFuel reverted in ${hash}`) };
+        else results[i] = { error: Object.assign(new Error(`burnFuel sent in ${hash}, receipt not seen yet`), { sentHash: hash }) };
+      }
+      return results;
+    });
+  }
+
+    burnFuel(user: `0x${string}`, tokens: number, positionId: string) {
     return this.send(this.deployment.fuel, FUEL_ABI, "burnFuel", [user, toWei(tokens), refFor(positionId)]);
   }
 
@@ -424,8 +527,41 @@ export class TokenChain {
     return this.send(this.deployment.fuel, FUEL_ABI, "payPremium", [user, toWei(tokens), refFor(positionId)]);
   }
 
-  cover(user: `0x${string}`, tokens: number, positionId: string) {
-    return this.send(this.deployment.vault, VAULT_ABI, "cover", [user, toWei(tokens), refFor(positionId)]);
+  /**
+   * Pay a cover. The vault's engine is either this wallet, or a cover guard that this wallet
+   * drives (a daily limit the Safe put in front of the vault): the cover goes through whichever.
+   */
+  async cover(user: `0x${string}`, tokens: number, positionId: string) {
+    const args = [user, toWei(tokens), refFor(positionId)] as const;
+    const me = this.writer.account.address.toLowerCase();
+    const vaultEngine = (await this.reader.readContract({ address: this.deployment.vault, abi: ENGINE_OF, functionName: "engine" })).toLowerCase();
+    if (vaultEngine === me) return this.paidIn(await this.send(this.deployment.vault, VAULT_ABI, "cover", args));
+    const guard = vaultEngine as `0x${string}`;
+    const [guardVault, guardEngine] = await Promise.all([
+      this.reader.readContract({ address: guard, abi: GUARD_ABI, functionName: "vault" }).catch(() => null),
+      this.reader.readContract({ address: guard, abi: GUARD_ABI, functionName: "engine" }).catch(() => null),
+    ]);
+    if (guardVault?.toLowerCase() !== this.deployment.vault.toLowerCase() || guardEngine?.toLowerCase() !== me) {
+      throw new Error(`the vault's engine ${guard} is neither this wallet nor a cover guard it drives`);
+    }
+    return this.paidIn(await this.send(guard, GUARD_ABI, "cover", args));
+  }
+
+  /** What the vault paid in a cover transaction, from its Covered events (0 if none). */
+  private async paidIn(hash: `0x${string}`): Promise<{ hash: `0x${string}`; paid?: number }> {
+    const receipt = await this.reader.getTransactionReceipt({ hash }).catch(() => null);
+    if (!receipt) return { hash };
+    let paid = 0n;
+    for (const log of receipt.logs) {
+      if (log.address.toLowerCase() !== this.deployment.vault.toLowerCase()) continue;
+      try {
+        const ev = decodeEventLog({ abi: COVERED_EVENT, data: log.data, topics: log.topics });
+        if (ev.eventName === "Covered") paid += ev.args.paid;
+      } catch {
+        /* another event */
+      }
+    }
+    return { hash, paid: fromWei(paid) };
   }
 
   /** Everything the flywheel page shows, read straight from the contracts. */

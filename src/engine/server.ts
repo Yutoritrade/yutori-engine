@@ -30,6 +30,7 @@ import { marketBySymbol } from "./symbols.js";
 import { findPool, inspectToken, MarketPrice, marketPriceUsd, TokenChain, verifyDeployment } from "./token.js";
 import type { TokenSettings } from "./store.js";
 import { fuelTokens, NO_TOKEN_TIER, premiumTokens, tierFor, type Tier } from "./tokenomics.js";
+import { MAX_SIZE_X } from "./position.js";
 import type { Runner } from "./runner.js";
 import type { Store } from "./store.js";
 
@@ -195,13 +196,30 @@ export function startServer(opts: {
   const accountOf = async (user: `0x${string}`) => {
     if (!token) return { tier: NO_TOKEN_TIER, staked: 0, stakeUsd: 0, fuel: 0, rewardsHype: 0, exit: null };
     const [staked, fuel, rewardsHype, exit] = await Promise.all([token.stakedOf(user), token.fuelOf(user), token.rewardsOf(user), token.exitOf(user)]);
-    const stakeUsd = staked * token.priceUsd;
+    const stakeUsd = Math.max(0, staked - (exit?.tokens ?? 0)) * token.priceUsd;
     return { tier: tierFor(stakeUsd), staked, stakeUsd, fuel, rewardsHype, exit };
   };
   const origins = opts.origin.split(",").map((o) => o.trim()).filter(Boolean);
 
   // Short-lived caches for reads that go out to Hyperliquid or Elysium. A failed read is not kept.
   const cache = new Map<string, { at: number; value: Promise<unknown> }>();
+  const PUBLIC_READS_PER_MIN = 120;
+  let readsWindowAt = 0;
+  let readsInWindow = 0;
+  /** `load`, unless this minute's budget of outside reads for unsigned requests is spent. */
+  const budgeted =
+    <T>(load: () => Promise<T>) =>
+    (): Promise<T> => {
+      const now = Date.now();
+      if (now - readsWindowAt >= 60_000) {
+        readsWindowAt = now;
+        readsInWindow = 0;
+      }
+      readsInWindow += 1;
+      if (readsInWindow > PUBLIC_READS_PER_MIN) return Promise.reject(Object.assign(new Error("busy, try again in a minute"), { status: 429 }));
+      return load();
+    };
+
   const cached = <T>(key: string, ms: number, load: () => Promise<T>): Promise<T> => {
     const hit = cache.get(key);
     if (hit && Date.now() - hit.at < ms) return hit.value as Promise<T>;
@@ -288,11 +306,11 @@ export function startServer(opts: {
       throw Object.assign(new Error(`stocks, indices and commodities open with a $YTR stake (tier "staker")`), { status: 403 });
     }
     const maxBudget = limits.maxBudget * tier.budgetMultiplier;
-    if (typeof p.budget !== "number" || p.budget < limits.minBudget || p.budget > maxBudget) {
-      throw bad(`budget must be $${limits.minBudget}–$${maxBudget}`);
+    if (typeof p.budget !== "number" || !Number.isFinite(p.budget) || !(p.budget > 0) || p.budget < limits.minBudget || p.budget > maxBudget) {
+      throw bad(Number.isFinite(maxBudget) ? `budget must be $${limits.minBudget}–$${maxBudget}` : `budget must be more than $${limits.minBudget}`);
     }
     const open = store.positions((x) => x.status === "open" && x.user.toLowerCase() === user.toLowerCase());
-    if (open.length >= limits.maxOpenPerUser) throw bad(`at most ${limits.maxOpenPerUser} open positions`);
+    if (open.length >= limits.maxOpenPerUser) throw bad(`at most ${limits.maxOpenPerUser} open positions`); // Infinity: never
     // One engine position per coin per account: two would net into one perp on Hyperliquid.
     if (open.some((x) => x.coin === market.coin)) throw bad(`you already have a yutori position in ${symbol}; close it first`);
     if (p.hardFloor !== undefined && typeof p.hardFloor !== "boolean") throw bad("hardFloor must be true or false");
@@ -324,7 +342,7 @@ export function startServer(opts: {
       if (req.method === "GET" && url.pathname === "/health") {
         const builder = exchange.builder ? { address: exchange.builder.address, rate: builderRate(exchange.builder) } : null;
         const tokenInfo = token ? { chainId: token.deployment.chainId, priceUsd: token.priceUsd, addresses: token.deployment, operator: token.operator } : null;
-        const lim = { minBudget: limits.minBudget, maxBudget: limits.maxBudget, maxDays: limits.maxDays, maxOpenPerUser: limits.maxOpenPerUser };
+        const lim = { minBudget: limits.minBudget, maxBudget: Number.isFinite(limits.maxBudget) ? limits.maxBudget : null, maxDays: limits.maxDays, maxOpenPerUser: Number.isFinite(limits.maxOpenPerUser) ? limits.maxOpenPerUser : null };
         return send(res, 200, { data: { ...runner.health(), paused: existsSync(limits.pauseFile), private: limits.allowedUsers !== null, builder, token: tokenInfo, limits: lim } }, origin);
       }
 
@@ -332,7 +350,7 @@ export function startServer(opts: {
       if (req.method === "GET" && url.pathname === "/account") {
         const user = url.searchParams.get("user") ?? "";
         if (!/^0x[0-9a-fA-F]{40}$/.test(user)) return send(res, 400, { error: "user address required" }, origin);
-        const a = await cached(`account:${user.toLowerCase()}`, 10_000, () => accountOf(user as `0x${string}`));
+        const a = await cached(`account:${user.toLowerCase()}`, 10_000, budgeted(() => accountOf(user as `0x${string}`)));
         return send(res, 200, { data: { token: Boolean(token), tier: a.tier, staked: a.staked, stakeUsd: a.stakeUsd, fuel: a.fuel, rewardsHype: a.rewardsHype, exit: a.exit, priceUsd: token?.priceUsd ?? null } }, origin);
       }
 
@@ -399,7 +417,7 @@ export function startServer(opts: {
         const m = marketBySymbol(url.searchParams.get("symbol") ?? "");
         if (!/^0x[0-9a-fA-F]{40}$/.test(user) || !m) return send(res, 400, { error: "user and symbol required" }, origin);
         if (exchange.network === "paper") return send(res, 200, { data: { free: null } }, origin);
-        const free = await cached(`margin:${user.toLowerCase()}:${m.coin}`, 10_000, () => exchange.freeMargin(user as `0x${string}`, m.coin));
+        const free = await cached(`margin:${user.toLowerCase()}:${m.coin}`, 10_000, budgeted(() => exchange.freeMargin(user as `0x${string}`, m.coin)));
         return send(res, 200, { data: { free } }, origin);
       }
 
@@ -461,7 +479,7 @@ export function startServer(opts: {
               paused: existsSync(limits.pauseFile),
               closingAll: !!limits.closeAllFile && existsSync(limits.closeAllFile),
               allowlist: limits.allowedUsers ? [...limits.allowedUsers] : null,
-              limits: { minBudget: limits.minBudget, maxBudget: limits.maxBudget, maxDays: limits.maxDays, maxOpenPerUser: limits.maxOpenPerUser },
+              limits: { minBudget: limits.minBudget, maxBudget: Number.isFinite(limits.maxBudget) ? limits.maxBudget : null, maxDays: limits.maxDays, maxOpenPerUser: Number.isFinite(limits.maxOpenPerUser) ? limits.maxOpenPerUser : null },
               builder: exchange.builder ? { address: exchange.builder.address, rate: builderRate(exchange.builder) } : null,
               stats: {
                 positions: all.length,
@@ -647,6 +665,7 @@ export function startServer(opts: {
         opening.add(who);
         try {
         if (existsSync(limits.pauseFile)) return send(res, 503, { error: "new positions are paused" }, origin);
+        if (exchange.network !== "paper" && !store.agent(r.user)?.approved) return send(res, 403, { error: "approve the agent key first" }, origin);
         const account = await accountOf(r.user);
         const open = await validateOpen(r.user, r.payload, account.tier);
         if (exchange.network !== "paper") {
@@ -662,6 +681,13 @@ export function startServer(opts: {
         const pos = await runner.open(
           open,
           async (sized, mark) => {
+          if (sized.units * mark > MAX_SIZE_X * open.budget) {
+            const x = Math.round((sized.units * mark) / open.budget);
+            throw Object.assign(
+              new Error(`This strike is too far for this expiry: the option would be ${x}× your budget in size, the most is ${MAX_SIZE_X}×. Pick a strike closer to the price or a longer expiry.`),
+              { status: 400 },
+            );
+          }
           // The engine runs on $YTR: the whole tenor's fuel (and any Hard Floor premium) must be there up front.
           if (token) {
             const need = fuelTokens(sized.units * mark, open.days * 24, token.priceUsd) + (open.hardFloor ? premiumTokens(open.budget, token.priceUsd) : 0);

@@ -61,6 +61,26 @@ export interface Position {
   coverVoid?: boolean;
   /** A cover that failed to send, retried by the runner. */
   coverOwed?: boolean;
+  /**
+   * The result when the close started. Hard Floor never pays for what happens after it: a close
+   * the engine cannot finish (agent revoked, orders refused) leaves the stakers' exposure here.
+   */
+  closeEquity?: number;
+  /** The cover still owed in tokens, fixed at the first attempt so a retry pays the same at any later price. */
+  coverTokens?: number;
+  /** A cover the pool paid only in part (its daily limit, its per-cover cap) is asked again after this. */
+  coverRetryAt?: number;
+  /** Losses (shares of the budget) where this option shrinks instead of closing; set at open. */
+  shrinkAt?: number[];
+  /** How many times it has shrunk so far. */
+  shrinks?: number;
+  /**
+   * The backstop: a reduce-only stop order resting on Hyperliquid at the price where this option
+   * would have lost its whole budget. If the engine is down or slow, Hyperliquid closes it there.
+   */
+  backstop?: { cloid: `0x${string}`; px: number; size: number };
+  /** Set at open: this position keeps a backstop. Positions opened before keep their old rules. */
+  backstopOn?: boolean;
 }
 
 /**
@@ -77,9 +97,30 @@ export interface Rules {
   band: number;
   /** Close a little before the loss reaches the budget, to leave room for slippage. */
   floorBuffer: number;
+  /**
+   * Losses, as shares of the budget, where a new option shrinks instead of running on to the floor:
+   * what is left of the budget buys a smaller option of the same strike and expiry, so the trade
+   * stays alive to expiry and the most it can lose does not change. Given to each position at open
+   * (Position.shrinkAt), so positions opened before keep the rules they were opened with.
+   */
+  shrinkAt?: number[];
 }
 
+/**
+ * The largest option, as a multiple of its budget in size. A cheap far strike on a short expiry
+ * would otherwise be thousands of times its budget: its hedge alone (fees, gaps on a huge size)
+ * can lose several budgets before the floor can act.
+ */
+export const MAX_SIZE_X = 50;
+
 export const DEFAULT_RULES: Rules = { band: 0.05, floorBuffer: 0.03 };
+
+/** A shrink spends this share of the budget left before the floor on the smaller option; the rest is room for its hedge. */
+export const SHRINK_SPEND = 0.8;
+/** A shrink at least halves the option; it never grows it. */
+export const SHRINK_MAX = 0.5;
+/** No shrink in the last hour: too little time for the smaller option to matter. */
+export const SHRINK_MIN_LEFT_MS = 3_600_000;
 
 /** Hyperliquid refuses orders worth less than this (USD). */
 export const MIN_ORDER_USD = 10;
@@ -90,6 +131,7 @@ export const equity = (p: Position, mark: number) => p.cash + p.held * mark - p.
 export type Decision =
   | { kind: "hold" }
   | { kind: "resize"; target: number }
+  | { kind: "shrink"; units: number }
   | { kind: "close"; reason: CloseReason };
 
 export function targetHeld(p: Position, mark: number, now: number): number {
@@ -100,7 +142,15 @@ export function targetHeld(p: Position, mark: number, now: number): number {
 export function decide(p: Position, mark: number, now: number, rules: Rules = DEFAULT_RULES): Decision {
   if (p.status !== "open") return { kind: "hold" };
   if (now >= p.expiry) return { kind: "close", reason: "expiry" };
-  if (equity(p, mark) <= -p.budget * (1 - rules.floorBuffer)) return { kind: "close", reason: "floor" };
+  const eq = equity(p, mark);
+  const level = p.shrinkAt?.[p.shrinks ?? 0];
+  if (level !== undefined && eq <= -p.budget * level && eq > -p.budget * (1 - rules.floorBuffer) && p.expiry - now > SHRINK_MIN_LEFT_MS) {
+    const room = p.budget * (1 - rules.floorBuffer) + eq;
+    const premium = price(p.side, mark, p.strike, (p.expiry - now) / YEAR_MS, p.vol);
+    const units = premium > 0 ? Math.min(p.units * SHRINK_MAX, (room * SHRINK_SPEND) / premium) : 0;
+    return { kind: "shrink", units };
+  }
+  if (eq <= -p.budget * (1 - rules.floorBuffer)) return { kind: "close", reason: "floor" };
   const target = targetHeld(p, mark, now);
   if (Math.abs(target - p.held) > rules.band * p.units) return { kind: "resize", target };
   return { kind: "hold" };

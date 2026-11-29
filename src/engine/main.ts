@@ -29,6 +29,7 @@
 //   PAUSE-<network>      exists: no new positions
 //   CLOSE-ALL-<network>  exists: every open position is closed next tick
 
+import { DEFAULT_RULES } from "./position.js";
 import { randomBytes } from "node:crypto";
 import { Anchorer } from "./anchor.js";
 import { makeExchange, type Network } from "./exchange.js";
@@ -85,6 +86,8 @@ const runner = new Runner(exchange, store, {
   ),
   anchorEveryMs: Number(process.env.ANCHOR_EVERY_MS ?? 600_000),
   token,
+  // Near the floor a new option shrinks at 70% and 90% of the budget lost, instead of closing.
+  rules: { ...DEFAULT_RULES, shrinkAt: [0.7, 0.9] },
 });
 const port = Number(process.env.ENGINE_PORT ?? 4100);
 
@@ -100,10 +103,12 @@ startServer({
   limits: {
     // Crypto on the main dex, stocks, indices and commodities on XYZ (see symbols.ts).
     coins: new Set(MARKETS.map((m) => m.symbol)),
-    minBudget: 10,
-    maxBudget: Number(process.env.ENGINE_MAX_BUDGET ?? (network === "mainnet" ? 20 : 500)),
-    maxDays: 30,
-    maxOpenPerUser: network === "mainnet" ? 2 : 5,
+    // Budget per option: any amount above zero unless these are set ("Infinity" or unset: no ceiling).
+    minBudget: Number(process.env.ENGINE_MIN_BUDGET ?? 0),
+    maxBudget: Number(process.env.ENGINE_MAX_BUDGET ?? Infinity),
+    maxDays: Number(process.env.ENGINE_MAX_DAYS ?? 30),
+    // No cap on open options (unset or "Infinity"); an account still runs one option per market.
+    maxOpenPerUser: Number(process.env.ENGINE_MAX_OPEN ?? Infinity),
     allowedUsers: allowed.length ? new Set([...allowed, ...readAllowFile(`data/ALLOW-${network}.json`)]) : null,
     pauseFile: `data/PAUSE-${network}`,
     allowFile: `data/ALLOW-${network}.json`,

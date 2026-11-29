@@ -201,6 +201,8 @@ describe("engine fixes from the audit", () => {
     await runner.tick();
     expect(pos.status).toBe("open"); // a rate limit is not the trader running dry
     fail = new Error('The contract function "burnFuel" reverted. Error: NotEnoughFuel()');
+    // A failed charge steps aside for a minute; the minute has passed.
+    (runner as unknown as { fuelRetryAfter: Map<string, number> }).fuelRetryAfter.clear();
     await runner.tick();
     expect(pos.status).toBe("closed");
     expect(pos.closeReason).toBe("fuel");

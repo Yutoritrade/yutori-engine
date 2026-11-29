@@ -25,9 +25,9 @@ export interface Tier {
 }
 
 export const TIERS: readonly Tier[] = [
-  { name: "open", minStakeUsd: 0, realizedMarkup: 1.25, allMarkets: false, budgetMultiplier: 1 },
-  { name: "staker", minStakeUsd: 100, realizedMarkup: 1.15, allMarkets: true, budgetMultiplier: 2 },
-  { name: "core", minStakeUsd: 1000, realizedMarkup: 1.1, allMarkets: true, budgetMultiplier: 5 },
+  { name: "open", minStakeUsd: 0, realizedMarkup: 1.25, allMarkets: true, budgetMultiplier: 1 },
+  { name: "staker", minStakeUsd: 10, realizedMarkup: 1.15, allMarkets: true, budgetMultiplier: 2 },
+  { name: "core", minStakeUsd: 100, realizedMarkup: 1.1, allMarkets: true, budgetMultiplier: 5 },
 ];
 
 /** With the token switched off, everyone gets the same terms the engine had before it. */
@@ -44,6 +44,12 @@ export function fuelTokens(notionalUsd: number, hours: number, priceUsd: number)
   if (priceUsd <= 0) throw new Error("token price must be positive");
   return (notionalUsd * FUEL_RATE_PER_DAY * (hours / 24)) / priceUsd;
 }
+
+/**
+ * Hard Floor covers options up to this many times their budget in size. The premium is a share of
+ * the budget, so a much larger position would put more on the stakers than it pays them.
+ */
+export { MAX_SIZE_X as HARD_FLOOR_MAX_SIZE } from "./position.js";
 
 /** Hard Floor premium for a budget, in tokens. */
 export function premiumTokens(budgetUsd: number, priceUsd: number): number {
