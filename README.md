@@ -20,8 +20,8 @@ in HYPE.
 | `src/engine/` | The engine: decisions, Hyperliquid orders, sealed agent keys, HTTP API, Elysium anchoring, token hooks |
 | `src/` (rest) | Option math (Black–Scholes, delta) and a replication backtest |
 | `test/` | Unit tests for the engine core, the runner and the tokenomics |
-| `contracts/` | Solidity: staking vault, fuel tank, flywheel, creator-fee reward stream, with tests |
-| `scripts/` | Smoke test, account check, on-chain deployment check, explorer verification, flywheel round, market probes, a multisig rehearsal on a fork |
+| `contracts/` | Solidity: staking vault, fuel tank, flywheel, creator-fee reward stream, cover guard, timelock and owner, with tests |
+| `scripts/` | Smoke test, account check, on-chain deployment check, explorer verification, flywheel round, market probes, multisig and timelock rehearsals on a fork |
 
 ## How a position works
 
@@ -127,6 +127,15 @@ positions and anchor batches.
 | Fuel tank | `0x18bff1c4fecb4f8d5e853e4a65bf37643a7a3754` |
 | Flywheel | `0x1ff08a7f1fb792b11dec1dbac5ea07128141a3f6` |
 | Creator-fee reserve | `0xb9226bf71092396a95183a88b32c50a482ad04f3` |
+| Cover guard (the vault's engine; at most 5% of the pool in covers a day) | `0xC092c8f5455d90429a063F1ae7a035FF1eb879f0` |
+| Owner (owns the vault, fuel tank, flywheel and cover guard) | `0xc8f06f2cd9e2f11d5aaac76b265cbd8cd8b0010f` |
+| Timelock (8-day delay; only the Safe proposes) | `0x0FeEd43b13ef7075C20D332cE9cb1172156A011e` |
+| Safe (2 of 3) | `0xb67Cc777265C7400f1f490d6733F781921fc0a00` |
+
+Every owner action on the vault, fuel tank, flywheel and cover guard goes through the owner contract,
+which only the timelock can drive: a change is public for 8 days before it can run, longer than the
+7-day unstake. The Safe can act at once only to stop: set the cover cap to zero and switch both
+engines off.
 
 All four protocol contracts are verified on the Elysium explorer. To check the
 live wiring yourself: `ENGINE_URL=https://<engine> npm run token:check`.

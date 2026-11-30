@@ -18,7 +18,7 @@ ARGS = [a for a in sys.argv[1:] if not a.startswith("--")]
 if not ARGS:
     sys.exit("usage: verify-elysium.py <deployer address> [--submit]")
 DEPLOYER = ARGS[0]
-NAMES = ["YutoriVault", "YutoriFuel", "YutoriFlywheel", "YutoriRewardStream"]
+NAMES = ["YutoriVault", "YutoriFuel", "YutoriFlywheel", "YutoriRewardStream", "YutoriCoverGuard", "YutoriTimelock", "YutoriOwner"]
 SUBMIT = "--submit" in sys.argv
 
 
