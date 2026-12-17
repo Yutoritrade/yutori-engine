@@ -12,7 +12,7 @@ import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol
 ///         of a share), and it pays the gap when a trader's loss overshoots the
 ///         floor they bought cover for. Leaving takes a cooldown, during which
 ///         the stake still earns and still covers, so nobody can step out just
-///         before a gap. Stake size also sets a trader's tier in the engine.
+///         before a gap; a ready exit lapses if not taken within two days. Stake size also sets a trader's tier in the engine.
 /// @dev Shares use a virtual offset (as OpenZeppelin's ERC4626 does) so the
 ///      first depositor cannot inflate the share price against later ones.
 ///      Nothing here lets the owner take staked tokens: the owner can only set
@@ -28,6 +28,9 @@ contract YutoriVault is Ownable2Step, ReentrancyGuard {
     address public engine;
 
     uint256 public constant COOLDOWN = 7 days;
+    /// @notice A ready exit must be taken within this long, or it lapses: nobody can hold one in
+    ///         reserve and step out the moment a cover is coming.
+    uint256 public constant EXIT_WINDOW = 2 days;
     uint256 public constant MAX_COVER_CAP_BPS = 2500;
     uint256 private constant VIRTUAL_SHARES = 1e3;
     uint256 private constant VIRTUAL_ASSETS = 1;
@@ -72,6 +75,7 @@ contract YutoriVault is Ownable2Step, ReentrancyGuard {
     error NotEngine();
     error Zero();
     error NotReady();
+    error Lapsed();
     error TooMuch();
     error SendFailed();
 
@@ -90,12 +94,30 @@ contract YutoriVault is Ownable2Step, ReentrancyGuard {
         return token.balanceOf(address(this));
     }
 
+    /// @notice What stakers own: the pool less the covers its guard has queued and not yet paid.
+    ///         Those belong to the traders already, so a staker who leaves meanwhile, or one who
+    ///         comes in, neither escapes nor buys into a share of them.
+    function stakersAssets() public view returns (uint256) {
+        uint256 a = totalAssets();
+        uint256 owed = _queuedCovers();
+        return a > owed ? a - owed : 0;
+    }
+
     function convertToShares(uint256 assets) public view returns (uint256) {
-        return (assets * (totalShares + VIRTUAL_SHARES)) / (totalAssets() + VIRTUAL_ASSETS);
+        return (assets * (totalShares + VIRTUAL_SHARES)) / (stakersAssets() + VIRTUAL_ASSETS);
     }
 
     function convertToAssets(uint256 shares) public view returns (uint256) {
-        return (shares * (totalAssets() + VIRTUAL_ASSETS)) / (totalShares + VIRTUAL_SHARES);
+        return (shares * (stakersAssets() + VIRTUAL_ASSETS)) / (totalShares + VIRTUAL_SHARES);
+    }
+
+    /// The engine seat is the cover guard (or, before one, a wallet that queues nothing). Bounded gas
+    /// and a failed or short answer read as nothing queued: a broken seat never blocks an exit.
+    function _queuedCovers() private view returns (uint256 owed) {
+        address e = engine;
+        if (e.code.length == 0) return 0;
+        (bool ok, bytes memory r) = e.staticcall{gas: 30_000}(abi.encodeWithSignature("pendingCovers()"));
+        if (ok && r.length >= 32) owed = abi.decode(r, (uint256));
     }
 
     /// @notice What a user's stake is worth now, in tokens (sets their tier).
@@ -135,6 +157,7 @@ contract YutoriVault is Ownable2Step, ReentrancyGuard {
     function withdraw() external nonReentrant returns (uint256 assets) {
         Exit memory e = exits[msg.sender];
         if (e.shares == 0 || block.timestamp < e.readyAt) revert NotReady();
+        if (block.timestamp > e.readyAt + EXIT_WINDOW) revert Lapsed();
         uint256 shares = e.shares > sharesOf[msg.sender] ? sharesOf[msg.sender] : e.shares;
         assets = convertToAssets(shares);
         delete exits[msg.sender];

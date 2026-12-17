@@ -4,7 +4,7 @@ Finds each creation tx from the admin wallet, matches its bytecode to the local
 Hardhat build, takes the constructor args from the tail, and submits the exact
 standard-JSON input to the explorer's Etherscan-style API.
 
-Usage: python scripts/verify-elysium.py <deployer address> [--submit]   (without --submit it only matches)
+Usage: python scripts/verify-elysium.py [--submit]   (without --submit it only matches)
 """
 import glob
 import json
@@ -14,10 +14,7 @@ import urllib.parse
 import urllib.request
 
 API = "https://elysium.kinetiq.xyz/explorer/api"
-ARGS = [a for a in sys.argv[1:] if not a.startswith("--")]
-if not ARGS:
-    sys.exit("usage: verify-elysium.py <deployer address> [--submit]")
-DEPLOYER = ARGS[0]
+DEPLOYER = "0x690e891955bA43d62F1100e623a550ce4539B278"
 NAMES = ["YutoriVault", "YutoriFuel", "YutoriFlywheel", "YutoriRewardStream", "YutoriCoverGuard", "YutoriTimelock", "YutoriOwner"]
 SUBMIT = "--submit" in sys.argv
 

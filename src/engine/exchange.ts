@@ -53,10 +53,44 @@ export interface StopFills {
 }
 
 /** One coin on an account: its signed size and, for an isolated position, the margin behind it. */
+/** A fill on a trader's account from an order the engine did not send. */
+export interface ForeignFill {
+  coin: string;
+  oid: number;
+  sz: string;
+  px: string;
+  time: number;
+  /** Hyperliquid closed the position itself (a liquidation), not someone's order. */
+  liquidation: boolean;
+}
+
+/**
+ * Every order the engine sends carries a client id starting with these 4 bytes ("yutr"), so its own
+ * orders can be told from anyone else's in the account's history, even across a restart.
+ */
+export const OWN_CLOID_PREFIX = "0x79757472";
+export const ownCloid = () => `${OWN_CLOID_PREFIX}${randomBytes(12).toString("hex")}` as `0x${string}`;
+
 export interface AccountPosition {
   size: number;
   isolatedMargin: number | null;
 }
+
+/**
+ * Hyperliquid's per-address allowance of exchange actions (orders, cancels, modifies, margin and
+ * leverage updates; info reads are free): 10,000 to start plus 1 per $1 traded since the address
+ * began. A batch of n orders or cancels counts n. Past the cap the address gets one action per 10 s;
+ * cancels alone may go on to min(cap + 100,000, 2 × cap).
+ */
+export interface RateLimit {
+  used: number;
+  cap: number;
+  /** Cumulative volume traded, USD. */
+  cumVlm: number;
+}
+
+/** Hyperliquid refused an action because the address is past its allowance. */
+export const isRateLimited = (e: unknown) => /too many cumulative requests/i.test(String((e as Error)?.message ?? e));
 
 export interface Exchange {
   readonly network: Network;
@@ -67,6 +101,16 @@ export interface Exchange {
   execute(intent: TradeIntent, agentKey: `0x${string}` | null): Promise<Fill>;
   /** Live only: is `agent` approved for `user` right now? Paper says yes. */
   agentApproved(user: `0x${string}`, agent: `0x${string}`): Promise<boolean>;
+  /**
+   * Live only: when the user's approval of the agent ends (ms; null: never, undefined: not approved).
+   * Hyperliquid gives a named agent 90 days; an option must not outlive the key that trades it.
+   */
+  agentValidUntil?(user: `0x${string}`, agent: `0x${string}`): Promise<number | null | undefined>;
+  /**
+   * Live only: fills on the account since `since` (ms) from orders the engine did not send. `cloids`
+   * are the engine's resting stops, so a stop placed before a restart still counts as its own.
+   */
+  foreignFills?(user: `0x${string}`, since: number, cloids: Set<string>): Promise<ForeignFill[]>;
   /** Live only: USDC the user can put up as margin on the coin's dex. Paper says Infinity. */
   freeMargin(user: `0x${string}`, coin: string): Promise<number>;
   /** Live: the user's signed position size in this coin on Hyperliquid right now. Paper: null (unknown). */
@@ -98,6 +142,8 @@ export interface Exchange {
   stopFills?(user: `0x${string}`, coin: string, cloid: `0x${string}`, since: number): Promise<StopFills>;
   /** Live, optional: take every reduce-only stop on this coin off the account (left from an earlier option). */
   cancelStaleStops?(user: `0x${string}`, coin: string, agentKey: `0x${string}` | null): Promise<number>;
+  /** Live, optional: the address's action allowance as Hyperliquid counts it (an info read, free). */
+  rateLimit?(user: `0x${string}`): Promise<RateLimit>;
   /** Live: move `usd` of free USDC into the isolated position's margin. Paper: nothing. */
   addMargin(user: `0x${string}`, coin: string, usd: number, long: boolean, agentKey: `0x${string}` | null): Promise<void>;
   /** Live with a builder code: has the user approved at least our fee? Otherwise true. */
@@ -290,6 +336,7 @@ export class HyperliquidExchange implements Exchange {
             s: String(size),
             r: intent.reduceOnly,
             t: { limit: { tif: "Ioc" } },
+            c: ownCloid(),
           },
         ],
         grouping: "na",
@@ -300,6 +347,7 @@ export class HyperliquidExchange implements Exchange {
     if (!status || typeof status !== "object" || !("filled" in status)) {
       throw new Error(`order not filled: ${JSON.stringify(status)}`);
     }
+    this.noteOwn(status.filled.oid);
     const filled = Number(status.filled.totalSz);
     const px = Number(status.filled.avgPx);
     const builderRate = this.builder ? this.builder.feeTenthsBps / 1e5 : 0;
@@ -310,6 +358,34 @@ export class HyperliquidExchange implements Exchange {
       fee: exact ? exact.total : filled * px * (TAKER_FEE + builderRate),
       protocolFee: exact ? exact.builder : filled * px * builderRate,
     };
+  }
+
+  /** Ids of the orders this engine sent (most recent kept), for the sentinel. */
+  private own = new Set<number>();
+  private noteOwn(oid: number) {
+    this.own.add(oid);
+    if (this.own.size > 50_000) this.own = new Set([...this.own].slice(-25_000));
+  }
+
+  async foreignFills(user: `0x${string}`, since: number, cloids: Set<string>) {
+    const fills = await this.info.userFillsByTime({ user, startTime: since });
+    const out: ForeignFill[] = [];
+    const byOid = new Map<number, boolean>();
+    for (const f of fills) {
+      if (this.own.has(f.oid)) continue;
+      let ours = byOid.get(f.oid);
+      if (ours === undefined) {
+        // Not noted in this run: the engine's by its client id (its prefix, or a stop it holds), or someone else's.
+        const st = await this.info.orderStatus({ user, oid: f.oid }).catch(() => null);
+        const cloid = st && st.status === "order" ? ((st.order.order as { cloid?: string | null }).cloid ?? "").toLowerCase() : "";
+        ours = cloid.startsWith(OWN_CLOID_PREFIX) || cloids.has(cloid);
+        byOid.set(f.oid, ours);
+      }
+      if (ours) continue;
+      const raw = f as { liquidation?: unknown; dir?: string };
+      out.push({ coin: f.coin, oid: f.oid, sz: f.sz, px: f.px, time: f.time, liquidation: Boolean(raw.liquidation) || /liquidat/i.test(raw.dir ?? "") });
+    }
+    return out;
   }
 
   private feeReads = 0;
@@ -329,6 +405,12 @@ export class HyperliquidExchange implements Exchange {
     if (!this.builder) return true;
     const max = await this.info.maxBuilderFee({ user, builder: this.builder.address });
     return max >= this.builder.feeTenthsBps;
+  }
+
+  async agentValidUntil(user: `0x${string}`, agent: `0x${string}`) {
+    const agents = await this.info.extraAgents({ user });
+    const a = agents.find((x) => x.address.toLowerCase() === agent.toLowerCase());
+    return a ? (a.validUntil ?? null) : undefined;
   }
 
   async agentApproved(user: `0x${string}`, agent: `0x${string}`) {
@@ -399,7 +481,7 @@ export class HyperliquidExchange implements Exchange {
         // Cancelled or rejected (or unknown to the exchange): place a new one below.
       }
     }
-    const cloid = `0x${randomBytes(16).toString("hex")}` as `0x${string}`;
+    const cloid = ownCloid();
     const res = await client.order({
       orders: [order(cloid)],
       grouping: "na",
@@ -407,6 +489,7 @@ export class HyperliquidExchange implements Exchange {
     });
     const status = res.response.data.statuses[0];
     if (status && typeof status === "object" && "error" in status) throw new Error(`backstop refused: ${String((status as { error: unknown }).error)}`);
+    if (status && typeof status === "object" && "resting" in status) this.noteOwn((status as { resting: { oid: number } }).resting.oid);
     return cloid;
   }
 
@@ -414,7 +497,18 @@ export class HyperliquidExchange implements Exchange {
     if (!agentKey) throw new Error("no agent key for this user");
     const m = (await this.assets()).get(coin);
     if (!m) throw new Error(`unknown coin ${coin}`);
-    await this.client(agentKey).cancelByCloid({ cancels: [{ asset: m.asset, cloid }] });
+    try {
+      await this.client(agentKey).cancelByCloid({ cancels: [{ asset: m.asset, cloid }] });
+    } catch (e) {
+      // Already off the book (it fired, or Hyperliquid dropped it): done. Asking again would fail forever.
+      const st = await this.info.orderStatus({ user, oid: cloid }).catch(() => null);
+      if (!st || (st.status === "order" && st.order.status === "open")) throw e;
+    }
+  }
+
+  async rateLimit(user: `0x${string}`): Promise<RateLimit> {
+    const r = await this.info.userRateLimit({ user });
+    return { used: r.nRequestsUsed, cap: r.nRequestsCap, cumVlm: Number(r.cumVlm) };
   }
 
   async stopFills(user: `0x${string}`, coin: string, cloid: `0x${string}`, since: number): Promise<StopFills> {

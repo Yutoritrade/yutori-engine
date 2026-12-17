@@ -1,0 +1,22 @@
+{
+  "chainId": 99901,
+  "deployedAt": "2026-12-09T18:28:20.718Z",
+  "deployer": "0xa3735cfb6afdfadd09dd8a26e68f038bfc00838c",
+  "usdcFuel": "0x8040b349bd52fc7107b1fc9a854d7e7192f6a42f",
+  "fuel": "0xbdfb54090704abe7c7649fbca3bd99e4dea22d12",
+  "usdc": "0xb47c4c8f73f009cc0c0d3f92b388d13e293f0b65",
+  "usdcPool": {
+    "currency0": "0x0000000000000000000000000000000000000000",
+    "currency1": "0xb47c4c8f73f009cc0c0d3f92b388d13e293f0b65",
+    "fee": 3000,
+    "tickSpacing": 60,
+    "hooks": "0x0000000000000000000000000000000000000000"
+  },
+  "ytrPool": {
+    "currency0": "0x0000000000000000000000000000000000000000",
+    "currency1": "0x5ebd8efb0ff0387702365ec0baccda20621f54eb",
+    "fee": 8388608,
+    "tickSpacing": 200,
+    "hooks": "0x6b1216a40b65c83e9c9e18a562c446697b8cf8ec"
+  }
+}

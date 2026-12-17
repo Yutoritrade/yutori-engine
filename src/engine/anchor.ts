@@ -10,10 +10,12 @@
 // re-hash it and compare with the chain. Without an anchor key the engine
 // still builds and stores batches ("dry"), it just sends nothing.
 
-import { createPublicClient, createWalletClient, defineChain, http, keccak256, toHex, type Hex } from "viem";
+import { createPublicClient, createWalletClient, defineChain, keccak256, toHex, type Hex } from "viem";
+import { noteSent } from "./sent.js";
 import { serial } from "./signer.js";
 import { privateKeyToAccount } from "viem/accounts";
 import type { LogEntry, Position } from "./position.js";
+import { rpcHttp } from "./rpc.js";
 
 export const ANCHOR_MAGIC = "0x79757431"; // "yut1"
 
@@ -88,11 +90,11 @@ export class Anchorer {
   private reader;
   readonly chainId: number | null;
 
-  constructor(key: Hex | undefined, which: "mainnet" | "testnet") {
+  constructor(key: Hex | undefined, which: "mainnet" | "testnet", rpc?: string) {
     const chain = which === "mainnet" ? elysium : elysiumTestnet;
     this.chainId = key ? chain.id : null;
-    this.reader = createPublicClient({ chain, transport: http() });
-    this.wallet = key ? createWalletClient({ chain, transport: http(), account: privateKeyToAccount(key) }) : null;
+    this.reader = createPublicClient({ chain, transport: rpcHttp(rpc ?? chain.rpcUrls.default.http[0]) });
+    this.wallet = key ? createWalletClient({ chain, transport: rpcHttp(rpc ?? chain.rpcUrls.default.http[0]), account: privateKeyToAccount(key) }) : null;
   }
 
   get address(): `0x${string}` | null {
@@ -114,6 +116,7 @@ export class Anchorer {
       // Same queue as the token transactions from this wallet, and mined before the next one goes.
       const tx = await serial(wallet.account.address, async () => {
         const sent = await wallet.sendTransaction({ to: wallet.account.address, value: 0n, data: anchorData(hash) });
+        noteSent(sent);
         await this.reader.waitForTransactionReceipt({ hash: sent, timeout: 90_000 }).catch(() => undefined);
         return sent;
       });

@@ -1,18 +1,23 @@
 {
   "name": "yutori-engine",
   "version": "0.1.0",
+  "private": true,
   "description": "Synthetic options on Hyperliquid perps: an engine that resizes a perp position by the option delta, with a hard loss budget.",
   "type": "module",
   "scripts": {
     "typecheck": "tsc --noEmit",
+    "check": "tsc --noEmit && vitest run",
     "test": "vitest run",
     "backtest": "tsx src/cli.ts",
     "engine": "tsx src/engine/main.ts",
     "engine:smoke": "tsx scripts/engine-smoke.ts",
+    "engine:testnet": "tsx --env-file=.env.testnet src/engine/main.ts",
+    "testnet:check": "tsx --env-file=.env.testnet scripts/testnet-check.ts",
     "engine:mainnet": "tsx --env-file=.env.mainnet src/engine/main.ts",
     "mainnet:check": "tsx scripts/mainnet-check.ts",
+    "token:e2e": "tsx scripts/token-e2e.ts",
     "flywheel": "tsx scripts/flywheel.ts",
-    "token:check": "tsx scripts/mainnet-token-check.ts"
+    "faucet": "tsx scripts/faucet.ts"
   },
   "devDependencies": {
     "@types/node": "^22.10.0",
@@ -21,7 +26,7 @@
   },
   "dependencies": {
     "@nktkas/hyperliquid": "^0.33.3",
-    "viem": "^2.58.8",
-    "tsx": "^4.19.2"
+    "tsx": "^4.19.2",
+    "viem": "^2.58.10"
   }
 }

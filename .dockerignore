@@ -1,0 +1,10 @@
+node_modules
+web
+site
+data
+out
+.env
+.env.*
+*.log
+.git
+marketing

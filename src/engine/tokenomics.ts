@@ -7,8 +7,8 @@
 //              pool; if a gap carries the loss past the floor, the pool pays
 //              the overshoot back.
 //   Tiers      staked $YTR (valued in USD) lowers the cushion the engine adds
-//              to realized volatility, opens stocks and commodities, and raises
-//              the size limit.
+//              to realized volatility and raises the size limit. Every market
+//              (stocks and commodities too) is open to every tier.
 
 export const FUEL_RATE_PER_DAY = 0.0002;
 export const HARD_FLOOR_RATE = 0.02;

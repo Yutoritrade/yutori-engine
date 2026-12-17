@@ -4,9 +4,14 @@
 // `engine` and which can do nothing else with anyone's tokens.
 
 import { readFileSync } from "node:fs";
+import { noteSent } from "./sent.js";
 import { serial } from "./signer.js";
-import { createPublicClient, createWalletClient, decodeEventLog, defineChain, encodeAbiParameters, encodeFunctionData, formatEther, http, keccak256, parseAbi, parseEther, toHex, type Hex } from "viem";
+import { isGrantUsed, type Allowance, type Authorization, type UsdcConversion } from "./grants.js";
+import { createPublicClient, createWalletClient, decodeEventLog, defineChain, encodeAbiParameters, encodeFunctionData, formatEther, keccak256, parseAbi, parseEther, toHex, type Hex } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
+
+import { signVoucher } from "./rewards-voucher.js";
+import { rpcHttp } from "./rpc.js";
 
 const VAULT_ABI = parseAbi([
   "function stakedOf(address) view returns (uint256)",
@@ -20,12 +25,57 @@ const VAULT_ABI = parseAbi([
   "function totalClaimed() view returns (uint256)",
   "function cover(address to, uint256 assets, bytes32 ref) returns (uint256)",
 ]);
+/** Fuel bought with USDC (YutoriUsdcFuel): converts a trader's USDC on their own signed grant. */
+const USDC_FUEL_ABI = parseAbi([
+  "struct Authorization { address user; uint256 premium; uint256 reserve; uint256 burn; uint64 deadline; bytes32 salt; }",
+  "function convert(Authorization a, bytes signature, uint256 usdcIn, uint256 minYtr, bytes32 inner) returns (uint256)",
+  "function usdcOf(address) view returns (uint256)",
+  "error Used()",
+  "error Expired()",
+  "error BadSignature()",
+  "error BadSalt()",
+  "error NotEnough()",
+  "error Short(uint256 got, uint256 min)",
+]);
+
 /** The cover guard (YutoriCoverGuard): the vault's engine when the owner puts a daily cover limit in front of it. */
 const GUARD_ABI = parseAbi([
   "function cover(address to, uint256 assets, bytes32 ref) returns (uint256)",
   "function vault() view returns (address)",
   "function engine() view returns (address)",
+  "function policies() view returns (address)",
+  "function coveredOf(bytes32) view returns (uint256)",
+  "function execute(uint256 id) returns (uint256)",
+  "event CoverQueued(uint256 indexed id, address indexed to, uint256 amount, bytes32 indexed ref, uint256 readyAt)",
+  "event CoverPaid(uint256 indexed id, address indexed to, uint256 paid, bytes32 indexed ref)",
+  "event CoverDropped(uint256 indexed id, bytes32 indexed ref, uint256 amount)",
+  "error NoPolicy()",
+  "error NotReady()",
+  "error Gone()",
 ]);
+/** What the guard's queue did, as the engine reads it from its logs (amounts in tokens, readyAt in ms). */
+export type GuardEvent =
+  | { kind: "queued"; id: string; ref: Hex; to: `0x${string}`; amount: number; readyAt: number; tx: `0x${string}` }
+  | { kind: "paid"; id: string; ref: Hex; amount: number; tx: `0x${string}` }
+  | { kind: "dropped"; id: string; ref: Hex; amount: number; tx: `0x${string}` };
+
+/** The guard's queue events in a receipt or a log range. */
+function guardEvents(logs: readonly { address: string; data: Hex; topics: readonly Hex[]; transactionHash: Hex | null }[], guard: string): GuardEvent[] {
+  const out: GuardEvent[] = [];
+  for (const log of logs) {
+    if (log.address.toLowerCase() !== guard.toLowerCase()) continue;
+    try {
+      const ev = decodeEventLog({ abi: GUARD_ABI, data: log.data, topics: log.topics as [Hex, ...Hex[]] });
+      const tx = (log.transactionHash ?? "0x") as `0x${string}`;
+      if (ev.eventName === "CoverQueued") out.push({ kind: "queued", id: ev.args.id.toString(), ref: ev.args.ref, to: ev.args.to, amount: fromWei(ev.args.amount), readyAt: Number(ev.args.readyAt) * 1000, tx });
+      else if (ev.eventName === "CoverPaid") out.push({ kind: "paid", id: ev.args.id.toString(), ref: ev.args.ref, amount: fromWei(ev.args.paid), tx });
+      else if (ev.eventName === "CoverDropped") out.push({ kind: "dropped", id: ev.args.id.toString(), ref: ev.args.ref, amount: fromWei(ev.args.amount), tx });
+    } catch {
+      /* another event */
+    }
+  }
+  return out;
+}
 const ENGINE_OF = parseAbi(["function engine() view returns (address)"]);
 const COVERED_EVENT = parseAbi(["event Covered(address indexed to, uint256 requested, uint256 paid, bytes32 indexed ref)"]);
 
@@ -34,6 +84,25 @@ const FUEL_ABI = parseAbi([
   "function totalBurned() view returns (uint256)",
   "function burnFuel(address user, uint256 amount, bytes32 ref)",
   "function payPremium(address user, uint256 amount, bytes32 ref)",
+  "function policyOf(bytes32 ref) view returns (address user, uint256 maxCover)",
+  "error PolicyExists()",
+  "error NotEnoughFuel()",
+  "function reserve(address user, uint256 amount, uint64 until, bytes32 ref)",
+  "function burnReserved(bytes32 ref, uint256 amount) returns (uint256)",
+  "function release(bytes32 ref)",
+  "function reserves(bytes32) view returns (address user, uint64 until, uint128 amount)",
+  "function lockedOf(address) view returns (uint256)",
+  "error ReserveExists()",
+  "error NoReserve()",
+  // Traders' signed grants: the engine spends no more of anyone's fuel than they signed for.
+  "struct Authorization { address user; uint256 premium; uint256 reserve; uint256 burn; uint64 deadline; bytes32 salt; }",
+  "function authorize(Authorization a, bytes signature)",
+  "function allowanceOf(address) view returns (uint256 premium, uint256 reserve, uint256 burn)",
+  "function authorizationDigest(Authorization a) view returns (bytes32)",
+  "error NotAllowed()",
+  "error Expired()",
+  "error Used()",
+  "error BadSignature()",
 ]);
 const FLYWHEEL_ABI = parseAbi([
   "function rounds() view returns (uint256)",
@@ -63,7 +132,57 @@ export interface Deployment {
   flywheel: `0x${string}`;
   /** Creator-fee reserve that streams HYPE to stakers (older deployments have none). */
   stream?: `0x${string}`;
+  /** The cover guard in front of the vault. Without it the vault's engine is taken as the guard. */
+  guard?: `0x${string}`;
+  /**
+   * Fuel tanks of an earlier pool on this vault (after a switch). The engine never sends anything
+   * to them; the site lets their traders take their fuel out or move it to `fuel`.
+   */
+  legacyFuel?: `0x${string}`[];
   testToken?: boolean;
+}
+
+const ADDRESS = /^0x[0-9a-fA-F]{40}$/;
+
+/**
+ * Earlier fuel tanks as given in settings or a deployments file: one address, a list, or a
+ * comma-separated string. Missing or empty: []. null when any entry is not an address.
+ */
+export function parseLegacyFuel(v: unknown): `0x${string}`[] | null {
+  if (v === undefined || v === null || v === "") return [];
+  const items = Array.isArray(v) ? v : typeof v === "string" ? v.split(",").map((s) => s.trim()).filter(Boolean) : null;
+  if (!items) return null;
+  const out: `0x${string}`[] = [];
+  for (const a of items) {
+    if (typeof a !== "string" || !ADDRESS.test(a)) return null;
+    if (!out.some((x) => x.toLowerCase() === a.toLowerCase())) out.push(a as `0x${string}`);
+  }
+  return out;
+}
+
+/**
+ * The contracts the engine uses, from a deployments file: deploy.ts writes them at the top,
+ * deploy-switch.ts under `deployment`.
+ */
+export function deploymentFromJson(raw: unknown): Deployment {
+  const top = (raw ?? {}) as Record<string, unknown>;
+  const d = (top.deployment && typeof top.deployment === "object" && !top.vault ? top.deployment : top) as Record<string, unknown>;
+  for (const k of ["token", "vault", "fuel", "flywheel"] as const) {
+    if (typeof d[k] !== "string" || !ADDRESS.test(d[k] as string)) throw new Error(`the deployment has no ${k} address`);
+  }
+  for (const k of ["stream", "guard"] as const) {
+    if (d[k] !== undefined && d[k] !== null && (typeof d[k] !== "string" || !ADDRESS.test(d[k] as string))) throw new Error(`the deployment's ${k} is not an address`);
+  }
+  const legacyFuel = parseLegacyFuel(d.legacyFuel);
+  if (!legacyFuel) throw new Error("the deployment's legacyFuel must be one or more addresses");
+  if (legacyFuel.some((a) => a.toLowerCase() === (d.fuel as string).toLowerCase())) throw new Error("legacyFuel lists the fuel tank in use");
+  return {
+    ...(d as unknown as Deployment),
+    chainId: Number(d.chainId),
+    stream: (d.stream as `0x${string}` | null | undefined) ?? undefined,
+    guard: (d.guard as `0x${string}` | null | undefined) ?? undefined,
+    legacyFuel,
+  };
 }
 
 const RPC: Record<number, string> = {
@@ -72,12 +191,15 @@ const RPC: Record<number, string> = {
   31337: "http://127.0.0.1:8545",
 };
 
+/** Elysium's logs are read up to this many blocks short of the newest (0.11 s each: about 11 s). */
+const LOGS_BEHIND = 100n;
+
 export const rpcFor = (chainId: number, override?: string) => override || RPC[chainId] || "";
 
 const reader = (chainId: number, rpc: string) =>
   createPublicClient({
     chain: defineChain({ id: chainId, name: `elysium-${chainId}`, nativeCurrency: { name: "HYPE", symbol: "HYPE", decimals: 18 }, rpcUrls: { default: { http: [rpc] } } }),
-    transport: http(rpc),
+    transport: rpcHttp(rpc),
   });
 
 const META_ABI = parseAbi([
@@ -91,6 +213,7 @@ const LINK_ABI = parseAbi([
   "function vault() view returns (address)",
   "function engine() view returns (address)",
   "function owner() view returns (address)",
+  "function policies() view returns (address)",
 ]);
 
 /** Contract code, following an EIP-1167 clone to its implementation (launchpad tokens are clones). */
@@ -133,10 +256,27 @@ export async function inspectToken(address: `0x${string}`, chainId: number, rpc:
 /** Checks that a set of contracts belongs together and accepts `operator` as the engine. */
 export async function verifyDeployment(d: Omit<Deployment, "testToken">, operator: `0x${string}`, rpc: string) {
   const c = reader(d.chainId, rpc);
-  const read = (address: `0x${string}`, fn: string) =>
-    c.readContract({ address, abi: LINK_ABI, functionName: fn as never }).then((v) => (v as string).toLowerCase()).catch(() => null);
+  return checkDeployment(d, operator, (address, fn) =>
+    c.readContract({ address, abi: LINK_ABI, functionName: fn as never }).then((v) => (v as string).toLowerCase()).catch(() => null),
+  );
+}
+
+/**
+ * verifyDeployment's checks over any reader (`read` gives an address-valued view, lowercased, or
+ * null when the contract has no such function). The fuel tank and the cover guard must both
+ * belong to the configured vault; earlier fuel tanks must be for the same token and are never the
+ * one in use. `engineOk`: the fuel tank and the guard take `operator` as their engine, and the
+ * vault pays covers through that guard (false before a switch's hand-over has run).
+ */
+export async function checkDeployment(
+  d: Omit<Deployment, "testToken">,
+  operator: `0x${string}`,
+  read: (address: `0x${string}`, fn: string) => Promise<string | null>,
+) {
   const eq = (a: string | null, b: string) => a === b.toLowerCase();
   const problems: string[] = [];
+  const notes: string[] = [];
+  const legacy = d.legacyFuel ?? [];
   const [vToken, fToken, fVault, wToken, wVault, vEngine, fEngine, sVault] = await Promise.all([
     read(d.vault, "token"),
     read(d.fuel, "token"),
@@ -148,11 +288,35 @@ export async function verifyDeployment(d: Omit<Deployment, "testToken">, operato
     d.stream ? read(d.stream, "vault") : Promise.resolve(null),
   ]);
   if (!eq(vToken, d.token)) problems.push("the vault is not for this token");
-  if (!eq(fToken, d.token) || !eq(fVault, d.vault)) problems.push("the fuel tank is not for this token and vault");
+  if (!eq(fToken, d.token)) problems.push("the fuel tank is not for this token");
+  if (!eq(fVault, d.vault)) problems.push("the fuel tank pays its premiums into another vault");
   if (!eq(wToken, d.token) || !eq(wVault, d.vault)) problems.push("the flywheel is not for this token and vault");
   if (d.stream && !eq(sVault, d.vault)) problems.push("the HYPE reserve is not for this vault");
-  const engineOk = eq(vEngine, operator) && eq(fEngine, operator);
-  return { ok: problems.length === 0, problems, engineOk };
+
+  // The cover guard: the one named, or else whatever the vault's engine is (when it is not the operator).
+  const guard = d.guard ?? (vEngine && !eq(vEngine, operator) ? (vEngine as `0x${string}`) : null);
+  let guardOk = false;
+  if (guard) {
+    const [gVault, gEngine, gPolicies] = await Promise.all([read(guard, "vault"), read(guard, "engine"), read(guard, "policies")]);
+    if (!eq(gVault, d.vault)) problems.push(d.guard ? "the cover guard is not for this vault" : `the vault's engine ${guard} is not a cover guard for this vault`);
+    // An older guard has no policies(): it cannot be checked, and is taken as it is.
+    else if (gPolicies !== null && !eq(gPolicies, d.fuel)) {
+      if (d.guard) problems.push("the cover guard reads its policies from another fuel tank");
+      else notes.push("the vault's cover guard reads its policies from another fuel tank: covers fail until the hand-over runs");
+    } else guardOk = eq(gEngine, operator);
+    if (d.guard && !eq(vEngine, d.guard)) notes.push(`the vault's engine is ${vEngine ?? "unknown"}, not this cover guard: covers wait for the hand-over`);
+  }
+
+  for (const l of legacy) {
+    if (l.toLowerCase() === d.fuel.toLowerCase()) {
+      problems.push("an earlier fuel tank is the fuel tank in use");
+      continue;
+    }
+    if (!eq(await read(l, "token"), d.token)) problems.push(`the earlier fuel tank ${l} is not for this token`);
+  }
+
+  const engineOk = eq(fEngine, operator) && (guard ? guardOk && eq(vEngine, guard) : eq(vEngine, operator));
+  return { ok: problems.length === 0, problems, notes, engineOk };
 }
 
 // ── market price ────────────────────────────────────────────────────────────
@@ -270,6 +434,8 @@ export const refFor = (positionId: string): Hex => keccak256(toHex(positionId));
 
 export class TokenChain {
   private reader;
+  private quick;
+  private logs;
   private writer;
   private chain;
 
@@ -293,21 +459,35 @@ export class TokenChain {
     });
     this.reader = createPublicClient({
       chain: this.chain,
-      transport: http(rpc, { retryCount: 3, retryDelay: 1_000 }),
+      transport: rpcHttp(rpc, { retryCount: 3, retryDelay: 1_000 }),
       ...(deployment.chainId === 99901 ? { batch: { multicall: true } } : {}),
     });
-    this.writer = createWalletClient({ chain: this.chain, transport: http(rpc), account: privateKeyToAccount(operatorKey) });
+    // Reads made inside the trading lock: short and without retries, so a slow node never holds it.
+    this.quick = createPublicClient({
+      chain: this.chain,
+      transport: rpcHttp(rpc, { timeout: 5_000, retryCount: 0 }),
+      ...(deployment.chainId === 99901 ? { batch: { multicall: true } } : {}),
+    });
+    // Logs always come from the chain's public RPC: a provider's free plan (YUTORI_RPC) serves 100 blocks
+    // a request, a minute of Elysium is over 500.
+    this.logs = createPublicClient({ chain: this.chain, transport: rpcHttp(RPC[deployment.chainId] ?? rpc, { timeout: 5_000, retryCount: 0 }) });
+    this.writer = createWalletClient({ chain: this.chain, transport: rpcHttp(rpc), account: privateKeyToAccount(operatorKey) });
   }
 
-  static fromEnv(env: NodeJS.ProcessEnv): TokenChain | null {
+  static fromEnv(env: NodeJS.ProcessEnv, rpc = env.YUTORI_RPC): TokenChain | null {
     const file = env.YUTORI_DEPLOYMENT;
     if (!file) return null;
-    const deployment = JSON.parse(readFileSync(file, "utf8")) as Deployment;
+    const deployment = deploymentFromJson(JSON.parse(readFileSync(file, "utf8")));
     const key = (env.YUTORI_OPERATOR_KEY ?? env.ELYSIUM_ANCHOR_KEY) as Hex | undefined;
     if (!key) throw new Error("YUTORI_DEPLOYMENT is set but there is no YUTORI_OPERATOR_KEY to act as the engine");
     const price = Number(env.YUTORI_PRICE_USD ?? 0);
     if (!(price > 0)) throw new Error("YUTORI_PRICE_USD must be a positive number");
-    return new TokenChain(deployment, key, price, env.YUTORI_RPC);
+    return new TokenChain(deployment, key, price, rpc);
+  }
+
+  /** One of the earlier fuel tanks the settings list (the engine never sends to them). */
+  isLegacyFuel(address: string): boolean {
+    return (this.deployment.legacyFuel ?? []).some((a) => a.toLowerCase() === address.toLowerCase());
   }
 
   get operator(): `0x${string}` {
@@ -336,14 +516,73 @@ export class TokenChain {
     return fromWei(await this.reader.readContract({ address: this.deployment.fuel, abi: FUEL_ABI, functionName: "fuelOf", args: [user] }));
   }
 
+  /** What the trader has signed for and the engine has not spent yet, in tokens. */
+  async allowanceOf(user: `0x${string}`): Promise<Allowance> {
+    const [premium, reserve, burn] = await this.quick.readContract({ address: this.deployment.fuel, abi: FUEL_ABI, functionName: "allowanceOf", args: [user] });
+    return { premium: fromWei(premium), reserve: fromWei(reserve), burn: fromWei(burn) };
+  }
+
+  /** The digest the tank keeps for a grant (the same one grants.ts computes locally). */
+  authorizationDigest(auth: Authorization): Promise<Hex> {
+    return this.quick.readContract({ address: this.deployment.fuel, abi: FUEL_ABI, functionName: "authorizationDigest", args: [auth] });
+  }
+
+  /**
+   * Send a trader's signed grant to the tank. Idempotent: a grant the tank already used (an earlier
+   * send whose receipt was not seen, or anyone else's) counts as done.
+   */
+  async authorize(auth: Authorization, signature: Hex, waitMs?: number): Promise<string> {
+    try {
+      return await this.send(this.deployment.fuel, FUEL_ABI, "authorize", [auth, signature], waitMs);
+    } catch (e) {
+      if (isGrantUsed(e)) return "already used";
+      throw e;
+    }
+  }
+
+  /** YutoriUsdcFuel on this chain (env USDC_FUEL): traders' fuel bought with USDC. Unset: off. */
+  usdcFuel?: `0x${string}`;
+
+  /**
+   * Buy fuel with a trader's USDC on their grant that asks for it. Idempotent: a grant already
+   * converted counts as done.
+   */
+  async convertUsdc(auth: Authorization, signature: Hex, c: UsdcConversion, waitMs?: number): Promise<string> {
+    if (!this.usdcFuel) throw new Error("no USDC fuel contract configured");
+    try {
+      return await this.send(this.usdcFuel, USDC_FUEL_ABI, "convert", [auth, signature, BigInt(c.usdcIn), BigInt(c.minYtr), c.inner], waitMs);
+    } catch (e) {
+      if (isGrantUsed(e)) return "already converted";
+      throw e;
+    }
+  }
+
+  /** A trader's USDC kept for fuel, in dollars (0 when the contract is not configured). */
+  async usdcFuelOf(user: `0x${string}`): Promise<number> {
+    if (!this.usdcFuel) return 0;
+    const raw = await this.quick.readContract({ address: this.usdcFuel, abi: USDC_FUEL_ABI, functionName: "usdcOf", args: [user] });
+    return Number(raw) / 1e6;
+  }
+
+  /** A wallet with code (a smart wallet): its grants are checked by the chain (ERC-1271), not here. */
+  async isContract(address: `0x${string}`): Promise<boolean> {
+    const code = await this.reader.getCode({ address });
+    return !!code && code !== "0x";
+  }
+
   /** Push whatever creator fees have streamed so far to stakers. Skips the gas when nothing is due. */
-  async drip(): Promise<{ amount: number; tx: string } | null> {
+  async drip(waitMs?: number): Promise<{ amount: number; tx: string } | null> {
     const s = this.deployment.stream;
     if (!s) return null;
-    const due = await this.reader.readContract({ address: s, abi: STREAM_ABI, functionName: "due" });
+    const due = await this.quick.readContract({ address: s, abi: STREAM_ABI, functionName: "due" });
     if (due === 0n) return null;
-    const tx = await this.send(s, STREAM_ABI, "drip", []);
+    const tx = await this.send(s, STREAM_ABI, "drip", [], waitMs);
     return { amount: fromWei(due), tx };
+  }
+
+  /** Sign a trader's rewards voucher (YutoriRewards.claim) with the engine's wallet: off chain, no transaction. */
+  signRewardsVoucher(pool: `0x${string}`, chainId: number, account: `0x${string}`, amount: bigint, deadline: bigint) {
+    return signVoucher(this.writer.account, pool, chainId, account, amount, deadline);
   }
 
   /** What only the admin page shows: the operator's gas, and who owns each contract. */
@@ -403,9 +642,14 @@ export class TokenChain {
     };
   }
 
-  private send(address: `0x${string}`, abi: typeof VAULT_ABI | typeof FUEL_ABI | typeof STREAM_ABI | typeof GUARD_ABI, functionName: string, args: readonly unknown[]) {
+  /**
+   * `waitMs`: the send runs inside the lock, so everything in it (the wait for the wallet's queue,
+   * the simulation, the prepare, the receipt) ends by `waitMs` from now: the pass's budget.
+   */
+  private send(address: `0x${string}`, abi: typeof VAULT_ABI | typeof FUEL_ABI | typeof STREAM_ABI | typeof GUARD_ABI | typeof USDC_FUEL_ABI, functionName: string, args: readonly unknown[], waitMs?: number) {
+    const deadline = waitMs === undefined ? undefined : Date.now() + waitMs;
     // One transaction at a time from the engine's wallet, mined before the next (see signer.ts).
-    return serial(this.writer.account.address, () => this.sendNow(address, abi, functionName, args));
+    return serial(this.writer.account.address, () => this.sendNow(address, abi, functionName, args, deadline));
   }
 
   /**
@@ -415,11 +659,15 @@ export class TokenChain {
    * `sentHash` and callers treat it as possibly done; if it does not, nothing went out and the
    * error is a plain one that is safe to retry.
    */
-  private async signAndSend(request: unknown, nonce?: number): Promise<`0x${string}`> {
+  private async signAndSend(request: unknown, nonce?: number, fast = false): Promise<{ hash: `0x${string}`; nonce: number }> {
     // simulateContract hands back a contract call (address, abi, function, args): turn it into the
     // plain transaction it stands for before preparing and signing it.
     const call = request as { address: `0x${string}`; abi: readonly unknown[]; functionName: string; args?: readonly unknown[]; gas?: bigint };
-    const prepared = await this.writer.prepareTransactionRequest({
+    // An earlier pool's fuel tank belongs to its traders now: nothing from this wallet goes to it.
+    if (this.isLegacyFuel(call.address)) throw new Error(`${call.functionName} not sent: ${call.address} is an earlier fuel tank`);
+    // Inside the lock: prepared and broadcast through the short, retry-free client (signing is local).
+    const via = (fast ? this.quick : this.writer) as unknown as Pick<typeof this.writer, "prepareTransactionRequest" | "sendRawTransaction">;
+    const prepared = await via.prepareTransactionRequest({
       account: this.writer.account,
       chain: this.chain,
       to: call.address,
@@ -430,39 +678,45 @@ export class TokenChain {
     } as never);
     const raw = await this.writer.signTransaction(prepared as never);
     const hash = keccak256(raw);
+    const used = Number((prepared as { nonce: number }).nonce);
+    noteSent(hash);
     let last: unknown;
     for (let attempt = 0; attempt < 3; attempt++) {
       try {
-        await this.writer.sendRawTransaction({ serializedTransaction: raw });
-        return hash;
+        await via.sendRawTransaction({ serializedTransaction: raw });
+        return { hash, nonce: used };
       } catch (e) {
         last = e;
         // The node already has these exact bytes: an earlier attempt got through.
-        if (/already known|known transaction/i.test(String((e as Error)?.message))) return hash;
+        if (/already known|known transaction/i.test(String((e as Error)?.message))) return { hash, nonce: used };
         await new Promise((r) => setTimeout(r, 300 * (attempt + 1)));
       }
     }
-    const seen = await this.reader.getTransaction({ hash }).then(
+    const seen = await (fast ? this.quick : this.reader).getTransaction({ hash }).then(
       () => true,
       (e: Error) => (/not found|could not be found/i.test(e.message) ? false : null),
     );
     const msg = String((last as Error)?.message ?? last).split("\n")[0];
     if (seen === false) throw new Error(`sending ${hash} failed, not sent: ${msg}`);
-    throw Object.assign(new Error(`${hash} may have been sent: ${msg}`), { sentHash: hash });
+    throw Object.assign(new Error(`${hash} may have been sent: ${msg}`), { sentHash: hash, sentNonce: used });
   }
 
-  private async sendNow(address: `0x${string}`, abi: typeof VAULT_ABI | typeof FUEL_ABI | typeof STREAM_ABI | typeof GUARD_ABI, functionName: string, args: readonly unknown[]) {
-    const { request } = await this.reader.simulateContract({
+  private async sendNow(address: `0x${string}`, abi: typeof VAULT_ABI | typeof FUEL_ABI | typeof STREAM_ABI | typeof GUARD_ABI | typeof USDC_FUEL_ABI, functionName: string, args: readonly unknown[], deadline?: number) {
+    const fast = deadline !== undefined;
+    // Its pass ran out while it waited for the wallet's queue: nothing went out, the next pass sends it.
+    if (fast && Date.now() >= deadline) throw new Error(`${functionName} not sent: the pass is out of time`);
+    const { request } = await (fast ? this.quick : this.reader).simulateContract({
       address,
       abi,
       functionName: functionName as never,
       args: args as never,
       account: this.writer.account,
     });
-    const hash = await this.signAndSend(request);
-    const receipt = await this.reader.waitForTransactionReceipt({ hash, timeout: 90_000 }).catch((e: Error) => {
+    const { hash, nonce } = await this.signAndSend(request, undefined, fast);
+    const waitMs = fast ? Math.max(1_000, deadline - Date.now()) : 90_000;
+    const receipt = await this.reader.waitForTransactionReceipt({ hash, timeout: waitMs }).catch((e: Error) => {
       // Sent, but no receipt yet: it may still mine. Callers must not send the same charge again.
-      throw Object.assign(new Error(`${functionName} sent in ${hash}, receipt not seen: ${e.message.split("\n")[0]}`), { sentHash: hash });
+      throw Object.assign(new Error(`${functionName} sent in ${hash}, receipt not seen: ${e.message.split("\n")[0]}`), { sentHash: hash, sentNonce: nonce });
     });
     if (receipt.status !== "success") throw new Error(`${functionName} reverted in ${hash}`);
     return hash;
@@ -497,7 +751,7 @@ export class TokenChain {
         // Signed before it is sent (signAndSend): a charge whose send errored and may have gone out
         // is counted, never burned twice; one the node never got is retried next tick.
         try {
-          const hash = await this.signAndSend(request, nonce);
+          const { hash } = await this.signAndSend(request, nonce);
           nonce += 1;
           sent.push({ i, hash });
         } catch (e) {
@@ -523,45 +777,196 @@ export class TokenChain {
     return this.send(this.deployment.fuel, FUEL_ABI, "burnFuel", [user, toWei(tokens), refFor(positionId)]);
   }
 
-  payPremium(user: `0x${string}`, tokens: number, positionId: string) {
-    return this.send(this.deployment.fuel, FUEL_ABI, "payPremium", [user, toWei(tokens), refFor(positionId)]);
+  /**
+   * Charge a Hard Floor premium; it writes the position's policy. A premium already charged (a
+   * retry after a receipt that was not seen) is reported as paid, never charged twice.
+   */
+  async payPremium(user: `0x${string}`, tokens: number, positionId: string, waitMs?: number): Promise<string> {
+    try {
+      return await this.send(this.deployment.fuel, FUEL_ABI, "payPremium", [user, toWei(tokens), refFor(positionId)], waitMs);
+    } catch (e) {
+      const [holder] = await this.policyOf(positionId).catch(() => [null] as const);
+      if (holder?.toLowerCase() === user.toLowerCase()) return "already paid";
+      throw e;
+    }
+  }
+
+  /**
+   * What became of a transaction that went out without its receipt being seen: mined (and how),
+   * still waiting, or gone from the node (never mined). "unknown" when the node cannot say.
+   * Nothing may be sent again for the same charge while it is "pending" or "unknown".
+   * With the transaction's `nonce`, "dropped" means its nonce was used by another transaction, so
+   * it can never mine; a nonce still free is "unknown" (another node may still hold it).
+   */
+  async txState(hash: `0x${string}`, nonce?: number): Promise<"success" | "reverted" | "pending" | "dropped" | "unknown"> {
+    const notFound = (e: Error) => /not found|could not be found/i.test(e.message);
+    const receipt = () => this.quick.getTransactionReceipt({ hash }).catch((e: Error) => (notFound(e) ? null : undefined));
+    const r = await receipt();
+    if (r === undefined) return "unknown";
+    if (r) return r.status === "success" ? "success" : "reverted";
+    const t = await this.quick.getTransaction({ hash }).then(
+      () => true,
+      (e: Error) => (notFound(e) ? false : null),
+    );
+    if (t === null) return "unknown";
+    if (t) return "pending";
+    if (nonce === undefined) return "dropped";
+    const latest = await this.quick.getTransactionCount({ address: this.writer.account.address, blockTag: "latest" }).catch(() => null);
+    if (latest === null || latest <= nonce) return "unknown";
+    // The nonce is used: by this transaction (mined since the first read) or by another one.
+    const again = await receipt();
+    if (again === undefined) return "unknown";
+    if (again) return again.status === "success" ? "success" : "reverted";
+    return "dropped";
+  }
+
+  /** Set a term's fuel aside for an on-chain option (it writes the reserve; one per position). */
+  reserveFuel(user: `0x${string}`, tokens: number, until: number, positionId: string, waitMs?: number) {
+    return this.send(this.deployment.fuel, FUEL_ABI, "reserve", [user, toWei(tokens), BigInt(Math.floor(until)), refFor(positionId)], waitMs);
+  }
+
+  burnReserved(positionId: string, tokens: number, waitMs?: number) {
+    return this.send(this.deployment.fuel, FUEL_ABI, "burnReserved", [refFor(positionId), toWei(tokens)], waitMs);
+  }
+
+  releaseFuel(positionId: string, waitMs?: number) {
+    return this.send(this.deployment.fuel, FUEL_ABI, "release", [refFor(positionId)], waitMs);
+  }
+
+  /** HYPE the engine's wallet has left for gas on Elysium. */
+  async operatorGas(): Promise<number> {
+    return Number(await this.reader.getBalance({ address: this.writer.account.address })) / 1e18;
+  }
+
+  /** A position's fuel reserve: whose, and how much is still set aside (null if none). */
+  async reserveOf(positionId: string): Promise<{ user: `0x${string}`; left: number } | null> {
+    const [user, , amount] = await this.quick.readContract({ address: this.deployment.fuel, abi: FUEL_ABI, functionName: "reserves", args: [refFor(positionId)] });
+    return /^0x0+$/.test(user) ? null : { user, left: fromWei(amount) };
+  }
+
+  /** A position's policy in tokens: the most the pool may pay for it, and what the guard has paid. */
+  async coverState(positionId: string, minBlock?: bigint): Promise<{ max: number; covered: number; guard?: string }> {
+    const [user, max] = await this.policyOf(positionId);
+    if (/^0x0+$/.test(user)) return { max: 0, covered: 0 };
+    const guard = (await this.quick.readContract({ address: this.deployment.vault, abi: ENGINE_OF, functionName: "engine" })) as `0x${string}`;
+    // After a cover mined: read at a block that has it. A node still behind it would show the
+    // count without that cover, and the same cover would be asked for again.
+    let at: bigint | undefined;
+    if (minBlock !== undefined) {
+      at = await this.quick.getBlockNumber({ cacheTime: 0 });
+      if (at < minBlock) throw new Error(`the node is at block ${at}, before the cover's block ${minBlock}: read again later`);
+    }
+    // Queued covers count here from the moment they are queued; a dropped one is given back.
+    const paid = await this.quick.readContract({ address: guard, abi: GUARD_ABI, functionName: "coveredOf", args: [refFor(positionId)], ...(at === undefined ? {} : { blockNumber: at }) });
+    return { max, covered: fromWei(paid), guard };
+  }
+
+  /** What a cover transaction that mined unseen did, read from its receipt (null: no receipt yet). */
+  async coverResult(hash: `0x${string}`): Promise<{ hash: `0x${string}`; paid?: number; queued?: { id: string; amount: number; readyAt: number }[]; guard?: string; block?: bigint } | null> {
+    const receipt = await this.quick.getTransactionReceipt({ hash });
+    if (!receipt || receipt.status !== "success" || !receipt.to) return null;
+    // The guard it went to, which may no longer be the vault's engine.
+    return this.paidIn(hash, receipt.to, receipt);
+  }
+
+  /** The guard the vault pays covers through (the vault's engine). */
+  private guard(): Promise<`0x${string}`> {
+    return this.quick.readContract({ address: this.deployment.vault, abi: ENGINE_OF, functionName: "engine" }) as Promise<`0x${string}`>;
+  }
+
+  /** Pay out a queued cover once it is ready (anyone may; it goes only to its trader). Reverts `Gone` once it ran. */
+  async executeCover(id: string, waitMs?: number): Promise<{ hash: `0x${string}`; paid?: number; dropped?: boolean }> {
+    const guard = await this.guard();
+    const hash = (await this.send(guard, GUARD_ABI, "execute", [BigInt(id)], waitMs)) as `0x${string}`;
+    const receipt = await this.quick.getTransactionReceipt({ hash }).catch(() => null);
+    const ev = receipt ? guardEvents(receipt.logs, guard).find((x) => x.id === id && x.kind !== "queued") : undefined;
+    return { hash, paid: ev?.kind === "paid" ? ev.amount : ev ? 0 : undefined, dropped: ev?.kind === "dropped" };
+  }
+
+  /**
+   * The guard's queue events from `from` (null: from the latest block on, nothing before), at
+   * most `maxBlocks` at once. `to` is the last block read; the next scan starts after it.
+   */
+  async guardLogs(from: bigint | null, maxBlocks = 2_000): Promise<{ guard: `0x${string}`; from: bigint; to: bigint; head: bigint; events: GuardEvent[] }> {
+    const guard = await this.guard();
+    // Behind the RPC's address several nodes answer, a few blocks apart. One behind refuses a range past
+    // its head or, a block past it, answers without that block's logs: a cover would go unseen for good.
+    const tip = await this.logs.getBlockNumber({ cacheTime: 0 }); // never a cached head: the scan would stall on it
+    const latest = tip > LOGS_BEHIND ? tip - LOGS_BEHIND : 0n;
+    const start = from ?? latest;
+    if (start > latest) return { guard, from: start, to: start - 1n, head: latest, events: [] };
+    const to = start + BigInt(maxBlocks) - 1n < latest ? start + BigInt(maxBlocks) - 1n : latest;
+    const logs = await this.logs.getLogs({ address: guard, fromBlock: start, toBlock: to });
+    return { guard, from: start, to, head: latest, events: guardEvents(logs, guard) };
+  }
+
+  /** Tokens the pool may still pay for a position under its policy (0 if none was bought). */
+  async coverRoom(positionId: string): Promise<number> {
+    const { max, covered } = await this.coverState(positionId);
+    return Math.max(0, max - covered);
+  }
+
+  /** The cover a position bought: who it goes to and the most the pool may pay, in tokens. */
+  async policyOf(positionId: string): Promise<readonly [`0x${string}`, number]> {
+    const [user, max] = await this.quick.readContract({ address: this.deployment.fuel, abi: FUEL_ABI, functionName: "policyOf", args: [refFor(positionId)] });
+    return [user, fromWei(max)] as const;
   }
 
   /**
    * Pay a cover. The vault's engine is either this wallet, or a cover guard that this wallet
    * drives (a daily limit the Safe put in front of the vault): the cover goes through whichever.
    */
-  async cover(user: `0x${string}`, tokens: number, positionId: string) {
+  async cover(user: `0x${string}`, tokens: number, positionId: string, waitMs?: number) {
     const args = [user, toWei(tokens), refFor(positionId)] as const;
     const me = this.writer.account.address.toLowerCase();
-    const vaultEngine = (await this.reader.readContract({ address: this.deployment.vault, abi: ENGINE_OF, functionName: "engine" })).toLowerCase();
-    if (vaultEngine === me) return this.paidIn(await this.send(this.deployment.vault, VAULT_ABI, "cover", args));
+    const vaultEngine = (await this.quick.readContract({ address: this.deployment.vault, abi: ENGINE_OF, functionName: "engine" })).toLowerCase();
+    // Covers go only through the guard: it pays only traders whose premium bought a cover.
+    if (vaultEngine === me) throw new Error("the vault pays this wallet's covers directly: put the cover guard in front of it");
     const guard = vaultEngine as `0x${string}`;
-    const [guardVault, guardEngine] = await Promise.all([
-      this.reader.readContract({ address: guard, abi: GUARD_ABI, functionName: "vault" }).catch(() => null),
-      this.reader.readContract({ address: guard, abi: GUARD_ABI, functionName: "engine" }).catch(() => null),
+    // After a switch the settings name the new guard: until the hand-over runs, the vault still pays
+    // through the old one, which knows only the old fuel tank's policies.
+    const named = this.deployment.guard?.toLowerCase();
+    if (named && named !== vaultEngine) throw new Error(`the vault's engine is ${guard}, not the cover guard ${this.deployment.guard}: the hand-over has not run`);
+    const [guardVault, guardEngine, guardPolicies] = await Promise.all([
+      this.quick.readContract({ address: guard, abi: GUARD_ABI, functionName: "vault" }).catch(() => null),
+      this.quick.readContract({ address: guard, abi: GUARD_ABI, functionName: "engine" }).catch(() => null),
+      // An older guard has no policies(): null, and it is taken as it is.
+      this.quick.readContract({ address: guard, abi: GUARD_ABI, functionName: "policies" }).catch(() => null),
     ]);
     if (guardVault?.toLowerCase() !== this.deployment.vault.toLowerCase() || guardEngine?.toLowerCase() !== me) {
       throw new Error(`the vault's engine ${guard} is neither this wallet nor a cover guard it drives`);
     }
-    return this.paidIn(await this.send(guard, GUARD_ABI, "cover", args));
+    if (guardPolicies && guardPolicies.toLowerCase() !== this.deployment.fuel.toLowerCase()) {
+      throw new Error(`the cover guard ${guard} reads its policies from ${guardPolicies}, not the fuel tank in use`);
+    }
+    return this.paidIn(await this.send(guard, GUARD_ABI, "cover", args, waitMs), guard);
   }
 
-  /** What the vault paid in a cover transaction, from its Covered events (0 if none). */
-  private async paidIn(hash: `0x${string}`): Promise<{ hash: `0x${string}`; paid?: number }> {
-    const receipt = await this.reader.getTransactionReceipt({ hash }).catch(() => null);
-    if (!receipt) return { hash };
+  /**
+   * What a cover transaction did: the covers the guard queued (paid later, by `execute`), or for
+   * an older guard that pays at once, what the vault paid from its Covered events.
+   */
+  private async paidIn(
+    hash: `0x${string}`,
+    guard: string,
+    known?: { logs: Parameters<typeof guardEvents>[0]; blockNumber: bigint },
+  ): Promise<{ hash: `0x${string}`; paid?: number; queued?: { id: string; amount: number; readyAt: number }[]; guard: string; block?: bigint }> {
+    const receipt = known ?? (await this.quick.getTransactionReceipt({ hash }).catch(() => null));
+    if (!receipt) return { hash, guard };
+    const block = receipt.blockNumber;
+    const queued = guardEvents(receipt.logs, guard).flatMap((e) => (e.kind === "queued" ? [{ id: e.id, amount: e.amount, readyAt: e.readyAt }] : []));
+    if (queued.length) return { hash, queued, guard, block };
     let paid = 0n;
     for (const log of receipt.logs) {
       if (log.address.toLowerCase() !== this.deployment.vault.toLowerCase()) continue;
       try {
-        const ev = decodeEventLog({ abi: COVERED_EVENT, data: log.data, topics: log.topics });
+        const ev = decodeEventLog({ abi: COVERED_EVENT, data: log.data, topics: log.topics as [Hex, ...Hex[]] });
         if (ev.eventName === "Covered") paid += ev.args.paid;
       } catch {
         /* another event */
       }
     }
-    return { hash, paid: fromWei(paid) };
+    return { hash, paid: fromWei(paid), guard, block };
   }
 
   /** Everything the flywheel page shows, read straight from the contracts. */
@@ -585,13 +990,16 @@ export class TokenChain {
       read<bigint>(d.vault, VAULT_ABI, "totalClaimed"),
     ]);
     const stream = await this.streamInfo();
+    // Fuel burned through earlier tanks on this vault counts too: the total never drops at a switch.
+    const legacyBurned = await Promise.all((d.legacyFuel ?? []).map((f) => read<bigint>(f, FUEL_ABI, "totalBurned").catch(() => 0n)));
+    const burnedAll = legacyBurned.reduce((t, b) => t + b, fuelBurned);
     return {
       chainId: d.chainId,
       symbol,
       priceUsd: this.priceUsd,
       supply: fromWei(supply),
       pool: { assets: fromWei(poolAssets), premiums: fromWei(premiums), covered: fromWei(covered) },
-      fuelBurned: fromWei(fuelBurned),
+      fuelBurned: fromWei(burnedAll),
       /** Creator fees paid to stakers in HYPE. */
       rewardsHype: { total: fromWei(rewards), claimed: fromWei(claimed) },
       stream,

@@ -1,6 +1,6 @@
-import { keccak256 } from "viem";
+import { encodeAbiParameters, encodeEventTopics, keccak256, parseAbi } from "viem";
 import { describe, expect, it } from "vitest";
-import { TokenChain } from "../src/engine/token.js";
+import { refFor, TokenChain } from "../src/engine/token.js";
 
 const addr = (n: number) => `0x${n.toString(16).padStart(40, "0")}` as `0x${string}`;
 
@@ -36,6 +36,8 @@ function chain(opts: { outOfFuel?: string[]; sendThrowsAt?: number; nodeHasIt?: 
       return { status: opts.reverted?.includes(n) ? "reverted" : "success", logs: [] };
     },
   };
+  // The short, retry-free reads made inside the lock go to the same script.
+  (t as unknown as { quick: unknown }).quick = (t as unknown as { reader: unknown }).reader;
   (t as unknown as { writer: unknown }).writer = {
     account: { address: addr(9) },
     // A send without a nonce (premium, cover) gets the next one, as the node would.
@@ -96,7 +98,7 @@ describe("burnFuelMany", () => {
 
   it("premiums and covers go out the same way: one signed transaction, re-broadcast on error", async () => {
     let sends = 0;
-    const { t } = chain();
+    const { t } = chain({ vaultEngine: addr(20), guard: { vault: addr(2), engine: addr(9) } });
     const w = (t as unknown as { writer: { sendRawTransaction: (x: unknown) => Promise<void> } }).writer;
     const orig = w.sendRawTransaction;
     w.sendRawTransaction = async (x) => {
@@ -109,10 +111,10 @@ describe("burnFuelMany", () => {
     expect(sends).toBe(2); // the same bytes again, not a second cover
   });
 
-  it("a cover goes to the vault, or through the cover guard when the Safe put one in front of it", async () => {
+  it("a cover goes only through the cover guard (it pays only traders whose premium bought one)", async () => {
     const direct = chain();
-    await direct.t.cover(addr(10), 5, "pos");
-    expect(direct.log.targets.at(-1)).toBe(addr(2));
+    await expect(direct.t.cover(addr(10), 5, "pos")).rejects.toThrow(/put the cover guard in front/);
+    expect(direct.log.targets).toEqual([]);
 
     const guarded = chain({ vaultEngine: addr(20), guard: { vault: addr(2), engine: addr(9) } });
     await guarded.t.cover(addr(10), 5, "pos");
@@ -130,5 +132,107 @@ describe("burnFuelMany", () => {
     expect((r[1]!.error as { sentHash?: string }).sentHash).toBeUndefined();
     expect(String((r[1]!.error as Error).message)).toMatch(/reverted/);
     expect(r[2]!.hash).toBeDefined();
+  });
+});
+
+describe("the guard's queue and transactions in flight", () => {
+  const GUARD = addr(20);
+  const EVENTS = parseAbi([
+    "event CoverQueued(uint256 indexed id, address indexed to, uint256 amount, bytes32 indexed ref, uint256 readyAt)",
+    "event CoverPaid(uint256 indexed id, address indexed to, uint256 paid, bytes32 indexed ref)",
+  ]);
+  const queuedLog = (id: bigint, amount: bigint, readyAt: bigint) => ({
+    address: GUARD,
+    topics: encodeEventTopics({ abi: EVENTS, eventName: "CoverQueued", args: { id, to: addr(10), ref: refFor("pos") } }),
+    data: encodeAbiParameters([{ type: "uint256" }, { type: "uint256" }], [amount, readyAt]),
+    transactionHash: "0xaa" as `0x${string}`,
+  });
+
+  it("a cover behind a queueing guard comes back queued (id, amount, when it can be paid), not paid", async () => {
+    const { t } = chain({ vaultEngine: GUARD, guard: { vault: addr(2), engine: addr(9) } });
+    const q = (t as unknown as { quick: { getTransactionReceipt: unknown } }).quick;
+    q.getTransactionReceipt = async () => ({ status: "success", logs: [queuedLog(3n, 5n * 10n ** 18n, 1_900_000_000n)] });
+    const r = await t.cover(addr(10), 5, "pos");
+    expect(r.paid).toBeUndefined();
+    expect(r.queued).toEqual([{ id: "3", amount: 5, readyAt: 1_900_000_000_000 }]);
+  });
+
+  it("execute reports what the guard paid out", async () => {
+    const { t } = chain({ vaultEngine: GUARD, guard: { vault: addr(2), engine: addr(9) } });
+    const q = (t as unknown as { quick: { getTransactionReceipt: unknown } }).quick;
+    q.getTransactionReceipt = async () => ({
+      status: "success",
+      logs: [{ address: GUARD, topics: encodeEventTopics({ abi: EVENTS, eventName: "CoverPaid", args: { id: 3n, to: addr(10), ref: refFor("pos") } }), data: encodeAbiParameters([{ type: "uint256" }], [2n * 10n ** 18n]), transactionHash: "0xbb" }],
+    });
+    const r = await t.executeCover("3");
+    expect(r.paid).toBe(2);
+    expect(r.dropped).toBe(false);
+  });
+
+  it("not found is dropped only once its nonce went to another transaction; a free nonce may still mine", async () => {
+    const { t } = chain(); // the node's latest nonce is 7
+    const q = (t as unknown as { quick: { getTransactionReceipt: unknown } }).quick;
+    q.getTransactionReceipt = async () => {
+      throw new Error("Transaction receipt could not be found");
+    };
+    expect(await t.txState("0x01", 7)).toBe("unknown"); // nonce 7 not used yet
+    expect(await t.txState("0x01", 5)).toBe("dropped"); // nonce 5 used, and not by it
+    expect(await t.txState("0x01")).toBe("dropped"); // no nonce kept: callers wait their 5 minutes
+  });
+
+  it("a cover that mined unseen is read from its receipt: the guard it went to, what it queued, its block", async () => {
+    const { t } = chain();
+    const q = (t as unknown as { quick: { getTransactionReceipt: unknown } }).quick;
+    q.getTransactionReceipt = async () => ({ status: "success", to: GUARD, blockNumber: 42n, logs: [queuedLog(3n, 5n * 10n ** 18n, 1_900_000_000n)] });
+    const r = await t.coverResult("0x01");
+    expect(r).toMatchObject({ guard: GUARD, block: 42n, queued: [{ id: "3", amount: 5, readyAt: 1_900_000_000_000 }] });
+  });
+
+  it("after a cover, what the guard counts is read at a block that has it, never from a node behind it", async () => {
+    const { t } = chain();
+    const q = (t as unknown as { quick: Record<string, unknown> }).quick;
+    const at: (bigint | undefined)[] = [];
+    q.getBlockNumber = async () => 10n;
+    q.readContract = async ({ functionName, blockNumber }: { functionName: string; blockNumber?: bigint }) => {
+      if (functionName === "policyOf") return [addr(10), 5n * 10n ** 18n];
+      if (functionName === "engine") return GUARD;
+      at.push(blockNumber);
+      return 2n * 10n ** 18n;
+    };
+    await expect(t.coverState("pos", 11n)).rejects.toThrow(/before the cover's block/);
+    expect(await t.coverState("pos", 9n)).toMatchObject({ max: 5, covered: 2, guard: GUARD });
+    expect(at).toEqual([10n]);
+  });
+});
+
+describe("sends inside the lock", () => {
+  it("are simulated, prepared and sent through the short client, and never start past their deadline", async () => {
+    const { t, log } = chain();
+    const r = t as unknown as { reader: Record<string, (x: unknown) => unknown>; quick: unknown; writer: Record<string, (x: unknown) => unknown> };
+    const used: string[] = [];
+    const reader = r.reader;
+    r.quick = {
+      ...reader,
+      simulateContract: async (x: unknown) => (used.push("simulate"), reader.simulateContract!(x)),
+      prepareTransactionRequest: async (x: unknown) => (used.push("prepare"), r.writer.prepareTransactionRequest!(x)),
+      sendRawTransaction: async (x: unknown) => (used.push("send"), r.writer.sendRawTransaction!(x)),
+    };
+    r.reader = {
+      ...reader,
+      simulateContract: async () => {
+        throw new Error("the slow client was used");
+      },
+    };
+    await t.releaseFuel("pos", 5_000);
+    expect(used).toEqual(["simulate", "prepare", "send"]);
+    expect(log.sent).toHaveLength(1);
+    // Its pass ran out (here: before it began): nothing goes out, and it is a plain error, safe to retry.
+    const err = (await t.releaseFuel("pos", -1).then(
+      () => ({ message: "sent" }),
+      (e: unknown) => e,
+    )) as { message: string; sentHash?: string };
+    expect(err).toMatchObject({ message: expect.stringMatching(/out of time/) });
+    expect(err.sentHash).toBeUndefined();
+    expect(log.sent).toHaveLength(1);
   });
 });

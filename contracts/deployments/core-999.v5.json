@@ -1,0 +1,12 @@
+{
+  "pricingBlock": 53705441,
+  "chainId": 999,
+  "deployedAt": "2026-12-12T13:30:04.808Z",
+  "deployer": "0xDcfeA3B09Aaaf2323c2f603E4219C052Ef24160E",
+  "safe": "0xF721B7b71f43b0b2b36e1d0B835181e893BdD85f",
+  "ops": "0x1715262ff357b86a34efd396b68a4c61c53dc84c",
+  "book": "0xe0da4c2ef54f29c443c70358707c8eb1ebe527ae",
+  "hedge": "0x65d9eff8d1678dee22f33f3fec5cddc4d819a6b6",
+  "pricing": "0xb5b180a284c408d62334306d3086708cc4cba07b",
+  "pricingVersion": 4
+}

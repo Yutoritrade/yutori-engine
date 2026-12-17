@@ -3,9 +3,10 @@
 // tested directly (test/engine-core.test.ts).
 
 import { delta, price, YEAR_MS, type Side } from "../math.js";
+import type { SignedGrant } from "./grants.js";
 
 export type Status = "open" | "closed";
-export type CloseReason = "expiry" | "floor" | "manual" | "error" | "fuel" | "liquidated";
+export type CloseReason = "expiry" | "floor" | "manual" | "error" | "fuel" | "liquidated" | "approval";
 
 export interface LogEntry {
   t: number;
@@ -70,6 +71,24 @@ export interface Position {
   coverTokens?: number;
   /** A cover the pool paid only in part (its daily limit, its per-cover cap) is asked again after this. */
   coverRetryAt?: number;
+  /** The whole cover in tokens, fixed at the first attempt; what is left is this less what the guard has paid. */
+  coverTotal?: number;
+  /** A cover that went out without its receipt seen: nothing more is sent until it mines or is dropped. */
+  coverPendingTx?: `0x${string}`;
+  /** When it went out, and its nonce: dropped only once another transaction took that nonce. */
+  coverPendingAt?: number;
+  coverPendingNonce?: number;
+  /** Covers the guard queued (paid out after its delay): the position is done once each is paid or dropped. */
+  coverQueued?: { id: string; amount: number; readyAt: number; tx?: string; guard?: string; paid?: number; paidAt?: number; dropped?: boolean; droppedAt?: number }[];
+  /** The guard the cover was counted with; only what earlier guards paid carries over (`coverPaidBefore`). */
+  coverGuard?: string;
+  coverPaidBefore?: number;
+  /** Tokens an older guard (one with no queue) paid at once, on `coverGuard`. */
+  coverPaidNow?: number;
+  /** The block of the last cover that mined: the guard's count is read at it or later. */
+  coverBlock?: string;
+  /** Cover transactions it sent: a queued cover from one of these is the engine's own. */
+  coverTxs?: string[];
   /** Losses (shares of the budget) where this option shrinks instead of closing; set at open. */
   shrinkAt?: number[];
   /** How many times it has shrunk so far. */
@@ -81,6 +100,14 @@ export interface Position {
   backstop?: { cloid: `0x${string}`; px: number; size: number };
   /** Set at open: this position keeps a backstop. Positions opened before keep their old rules. */
   backstopOn?: boolean;
+  /**
+   * The trader's signed fuel grant, sent with the open: the Hard Floor premium and the term's fuel.
+   * The engine spends no more of their fuel than it (and any later grant) allows; `sent` once the
+   * tank has it.
+   */
+  grant?: SignedGrant & { digest?: `0x${string}`; sent?: boolean };
+  /** The signed allowance ran out mid-term: noted and alerted once, nothing burned past it. */
+  grantShort?: boolean;
 }
 
 /**
@@ -124,6 +151,19 @@ export const SHRINK_MIN_LEFT_MS = 3_600_000;
 
 /** Hyperliquid refuses orders worth less than this (USD). */
 export const MIN_ORDER_USD = 10;
+/**
+ * The smallest resize the engine sends: $10 at the mark can be under $10 at the IOC's 1% limit
+ * after lot rounding, which Hyperliquid refuses (an error, then a close for errors).
+ */
+export const RESIZE_MIN_USD = 12;
+
+/**
+ * How far the hedge may sit from the delta target before it is resized, in coin units: a share of
+ * the option's size, and never less than one order's minimum. Only the replica's tracking widens;
+ * the floor and the backstop are measured on what is really held, so the budget does not move.
+ */
+export const resizeBand = (p: Pick<Position, "units">, mark: number, rules: Rules = DEFAULT_RULES) =>
+  Math.max(rules.band * Math.abs(p.units), RESIZE_MIN_USD / mark);
 
 /** Mark-to-market result of the replica, after fees and funding. */
 export const equity = (p: Position, mark: number) => p.cash + p.held * mark - p.funding;
@@ -152,7 +192,7 @@ export function decide(p: Position, mark: number, now: number, rules: Rules = DE
   }
   if (eq <= -p.budget * (1 - rules.floorBuffer)) return { kind: "close", reason: "floor" };
   const target = targetHeld(p, mark, now);
-  if (Math.abs(target - p.held) > rules.band * p.units) return { kind: "resize", target };
+  if (Math.abs(target - p.held) > resizeBand(p, mark, rules)) return { kind: "resize", target };
   return { kind: "hold" };
 }
 
@@ -180,6 +220,15 @@ export interface OpenRequest {
   budget: number;
   hardFloor?: boolean;
   tier?: string;
+  /** A quarterly option: its fixed expiry (ms). Its length is measured from the moment it opens. */
+  expiry?: number;
+  /** The trader's signed fuel grant (checked by the open route): kept on the position. */
+  grant?: SignedGrant & { digest?: `0x${string}` };
+}
+
+/** The option's length in days at `now`: fixed for a 1–30 day option, what is left for a quarterly. */
+export function termDays(req: Pick<OpenRequest, "days" | "expiry">, now: number): number {
+  return req.expiry !== undefined ? (req.expiry - now) / 86_400_000 : req.days;
 }
 
 /** Size an option so its premium at `vol` equals the budget. */
@@ -200,7 +249,8 @@ export function newPosition(
   volSource: Position["volSource"],
   now: number,
 ): Position {
-  const { strike, units } = sizeOption(req, mark, vol);
+  const days = termDays(req, now);
+  const { strike, units } = sizeOption({ ...req, days }, mark, vol);
   return {
     id,
     user: req.user,
@@ -215,7 +265,7 @@ export function newPosition(
     volSource,
     budget: req.budget,
     openedAt: now,
-    expiry: now + req.days * 86_400_000,
+    expiry: req.expiry ?? now + req.days * 86_400_000,
     entryMark: mark,
     held: 0,
     cash: 0,
@@ -225,6 +275,7 @@ export function newPosition(
     lastTick: now,
     hardFloor: req.hardFloor ?? false,
     tier: req.tier,
+    ...(req.grant ? { grant: { ...req.grant } } : {}),
     fuelPaidUntil: now,
     fuelBurned: 0,
     protocolFees: 0,
@@ -234,7 +285,7 @@ export function newPosition(
       {
         t: now,
         kind: "open",
-        text: `${req.side} ${req.symbol} (${req.margin} ${req.leverage}×) strike ${strike.toPrecision(6)} for ${req.days}d, budget $${req.budget}, ${units.toPrecision(4)} units at vol ${(vol * 100).toFixed(1)}% (${volSource})`,
+        text: `${req.side} ${req.symbol} (${req.margin} ${req.leverage}×) strike ${strike.toPrecision(6)} ${req.expiry !== undefined ? `quarterly to ${new Date(req.expiry).toISOString().slice(0, 10)} (${days.toFixed(1)}d)` : `for ${req.days}d`}, budget $${req.budget}, ${units.toPrecision(4)} units at vol ${(vol * 100).toFixed(1)}% (${volSource})`,
       },
     ],
   };

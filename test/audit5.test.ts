@@ -6,6 +6,7 @@ import { roundSize, type AssetInfo, type Exchange, type Fill, type MarketSnapsho
 import { equity, newPosition } from "../src/engine/position.js";
 import { Runner } from "../src/engine/runner.js";
 import { Store } from "../src/engine/store.js";
+import { refFor } from "../src/engine/token.js";
 
 const user = "0x000000000000000000000000000000000000dEaD" as const;
 
@@ -55,7 +56,11 @@ function fakeToken() {
     burns: [] as number[],
     async cover(_u: string, tokens: number) {
       t.covers.push(tokens);
-      return "0xcover";
+      return { hash: "0xcover", paid: tokens };
+    },
+    // As the cover guard: a policy far larger than any cover here, and what was paid so far.
+    async coverState() {
+      return { max: 1e12, covered: t.covers.reduce((a, b) => a + b, 0) };
     },
     async burnFuel(_u: string, tokens: number) {
       t.burns.push(tokens);
@@ -148,5 +153,46 @@ describe("fuel", () => {
     pos.fuelPaidUntil = Date.now() - 3 * 3_600_000;
     await runner.tick();
     expect(token.burns.length).toBe(0);
+  });
+});
+
+describe("Hard Floor cover behind a guard that queues covers", () => {
+  it("a queued cover is not paid: owed until the guard pays it out; one dropped is queued again", async () => {
+    const { ex, token, store, runner, pos } = setup();
+    // As the new guard: a cover is queued (counted at once), paid out only by execute after 12 h.
+    const queue = new Map<string, number>();
+    let counted = 0;
+    const t = token as unknown as { cover: unknown; coverState: unknown; covers: number[] };
+    t.cover = async (_u: string, tokens: number) => {
+      t.covers.push(tokens);
+      const id = String(queue.size + counted);
+      queue.set(id, tokens);
+      counted += tokens;
+      return { hash: `0xq${id}`, queued: [{ id, amount: tokens, readyAt: Date.now() + 12 * 3_600_000 }] };
+    };
+    t.coverState = async () => ({ max: 1e12, covered: counted });
+    await runner.tick();
+    ex.mark = 1000; // a gap far past the floor
+    await runner.tick();
+    expect(pos.status).toBe("closed");
+    expect(pos.coverQueued).toHaveLength(1);
+    expect(pos.coverOwed).toBe(true); // queued is not paid
+    expect(pos.log.some((n) => /queued, paid from/.test(n.text))).toBe(true);
+    const owed = t.covers[0]!;
+    expect(runner.ownsCover({ ref: refFor(pos.id), id: "0", tx: "0xq0" })).toBe(true);
+    expect(runner.ownsCover({ ref: refFor("someone else"), id: "0", tx: "0xq0" })).toBe(false);
+    // The Safe stopped the guard: the cover is dropped and its amount given back, so it is owed again.
+    counted -= queue.get("0")!;
+    runner.coverSettled({ kind: "dropped", id: "0", ref: refFor(pos.id), amount: owed, tx: "0xexec" }, Date.now());
+    await runner.tick();
+    expect(t.covers).toEqual([owed, owed]); // queued once more
+    await runner.tick();
+    expect(t.covers).toHaveLength(2); // and not again while it waits
+    const second = pos.coverQueued!.at(-1)!.id;
+    runner.coverSettled({ kind: "paid", id: second, ref: refFor(pos.id), amount: owed, tx: "0xexec2" }, Date.now());
+    await runner.tick();
+    expect(pos.coverOwed).toBeUndefined();
+    expect(pos.log.some((n) => /cover #\d+ paid back/.test(n.text))).toBe(true);
+    void store;
   });
 });

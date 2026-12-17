@@ -183,6 +183,10 @@ describe("fuel in one batch", () => {
   const fakeToken = (behave: (user: string, i: number) => { hash?: string; error?: unknown }) => {
     const t = {
       priceUsd: 1,
+      // Signed for plenty: these tests are about batching, not grants.
+      async allowanceOf() {
+        return { premium: 1e12, reserve: 1e12, burn: 1e12 };
+      },
       batches: [] as number[],
       async burnFuelMany(items: { user: string }[]) {
         t.batches.push(items.length);
@@ -256,6 +260,10 @@ describe("robustness", () => {
   it("charges one position per account per tick", async () => {
     const t = {
       priceUsd: 1,
+      // Signed for plenty: these tests are about batching, not grants.
+      async allowanceOf() {
+        return { premium: 1e12, reserve: 1e12, burn: 1e12 };
+      },
       batches: [] as string[][],
       async burnFuelMany(its: { user: string }[]) {
         t.batches.push(its.map((x) => x.user));

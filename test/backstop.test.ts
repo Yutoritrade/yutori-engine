@@ -216,12 +216,17 @@ describe("Hard Floor cover paid in part", () => {
   it("records what the pool really paid and asks for the rest an hour later", async () => {
     const asked: number[] = [];
     let limit = 0.5; // the guard lets half through now
+    let paidSoFar = 0;
     const token = {
       priceUsd: 1,
       async cover(_u: string, tokens: number) {
         asked.push(tokens);
         const paid = tokens * limit;
+        paidSoFar += paid;
         return { hash: "0xcover", paid };
+      },
+      async coverState() {
+        return { max: 1e12, covered: paidSoFar };
       },
     };
     const proxy = new Proxy(token, { get: (o, k) => (k in o ? o[k as keyof typeof o] : k === "then" ? undefined : async () => undefined) });
@@ -243,6 +248,56 @@ describe("Hard Floor cover paid in part", () => {
     await runner.tick();
     expect(asked[1]).toBeCloseTo(first / 2, 6);
     expect(pos.covered).toBeCloseTo(first, 6);
+    expect(pos.coverOwed).toBeUndefined();
+  });
+});
+
+describe("Hard Floor cover in flight", () => {
+  it("a cover sent without its receipt seen is never sent again while it may still mine", async () => {
+    const asked: number[] = [];
+    let state: "pending" | "success" = "pending";
+    let landed = 0;
+    let first = true;
+    const token = {
+      priceUsd: 1,
+      async cover(_u: string, tokens: number) {
+        asked.push(tokens);
+        if (first) {
+          first = false;
+          throw Object.assign(new Error("receipt not seen"), { sentHash: "0xslow" });
+        }
+        landed += tokens;
+        return { hash: "0xcover", paid: tokens };
+      },
+      async coverState() {
+        return { max: 1e12, covered: landed + (state === "success" ? asked[0]! : 0) };
+      },
+      async txState() {
+        return state;
+      },
+      // Its receipt, once mined: the guard paid what it asked for.
+      async coverResult(hash: string) {
+        return state === "success" ? { hash, paid: asked[0]! } : null;
+      },
+    };
+    const proxy = new Proxy(token, { get: (o, k) => (k in o ? o[k as keyof typeof o] : k === "then" ? undefined : async () => undefined) });
+    const { ex, store } = setup("call");
+    const runner = new Runner(ex, store, { tickMs: 60_000, log: () => {}, token: proxy as never });
+    const pos = store.positions()[0]!;
+    pos.hardFloor = true;
+    await runner.tick();
+    ex.mark = 1000;
+    await runner.tick(); // closes; the cover goes out, its receipt unseen
+    expect(asked.length).toBe(1);
+    for (let i = 0; i < 3; i++) {
+      pos.coverRetryAt = Date.now() - 1;
+      await runner.tick(); // still pending: nothing sent
+    }
+    expect(asked.length).toBe(1);
+    state = "success"; // it mined
+    pos.coverRetryAt = Date.now() - 1;
+    await runner.tick();
+    expect(asked.length).toBe(1); // the guard counted it: nothing more owed
     expect(pos.coverOwed).toBeUndefined();
   });
 });

@@ -1,0 +1,8 @@
+{
+  "chainId": 999,
+  "deployedAt": "2026-12-12T14:32:03.589Z",
+  "deployer": "0xDcfeA3B09Aaaf2323c2f603E4219C052Ef24160E",
+  "book": "0xe0da4c2ef54f29c443c70358707c8eb1ebe527ae",
+  "factory": "0x446bb58dcc2915c873a305e9806ee0e03863ee4e",
+  "boxImpl": "0x25244FF3a56497115f5A642A09322B6c03cb6985"
+}

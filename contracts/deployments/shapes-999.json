@@ -1,0 +1,18 @@
+{
+  "chainId": 999,
+  "deployedAt": "2026-12-05T00:52:02.500Z",
+  "deployer": "0xDcfeA3B09Aaaf2323c2f603E4219C052Ef24160E",
+  "safe": "0xF721B7b71f43b0b2b36e1d0B835181e893BdD85f",
+  "core": "0xd496f1b14364eb1e18647ea32d553a9a7d546f7a",
+  "ops": "0x428c56b7731a671f7e73b1956cff96c76a48a2fa",
+  "shapeOps": "0xa41aab5fcd8d91532aef971eea52971311fbef89",
+  "book": "0x0de4fe168eb730da6c8eeea1c8f0a748471cc179",
+  "hedge": "0xe63d74f6bc5aeda0810bf0cd2d182ed4b16e0691",
+  "pricing": "0x866dc713b9fa2a5385a560297f1546d2f49908f2",
+  "markets": 37,
+  "timelock": "0xd0cdb6d0e35734eaefc1277ba8a5ec29ba784f2a",
+  "bookOwner": "0xbc20ae2a3f1777f830fd5d934fb01fba31553414",
+  "owner": "0xbc20ae2a3f1777f830fd5d934fb01fba31553414",
+  "timelockSeconds": 691200,
+  "handedOverAt": "2026-12-05T01:08:42.773Z"
+}

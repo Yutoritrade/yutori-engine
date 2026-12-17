@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { network } from "hardhat";
 import { keccak256, parseEther, toFunctionSelector, toHex } from "viem";
+import { grant } from "./helpers/grant.js";
 
 const { viem, networkHelpers } = await network.create();
 const { time } = networkHelpers;
@@ -63,6 +64,21 @@ describe("YutoriVault", () => {
     const got = (await token.read.balanceOf([alice.account.address])) - before;
     assert.ok(got > T(1099) && got <= T(1100));
     assert.equal(await vault.read.sharesOf([alice.account.address]), 0n);
+  });
+
+  it("a ready exit lapses after two days: nobody keeps one in reserve to step out before a cover", async () => {
+    const { token, vault, alice, as } = await deploy();
+    await (await as(alice, "TestYutori", token.address)).write.faucet([T(100)]);
+    await (await as(alice, "TestYutori", token.address)).write.approve([vault.address, T(100)]);
+    const v = await as(alice, "YutoriVault", vault.address);
+    await v.write.stake([T(100)]);
+    await v.write.requestExit([await vault.read.sharesOf([alice.account.address])]);
+    await time.increase(7 * DAY + 2 * DAY + 60);
+    await reverts(v.write.withdraw(), "Lapsed");
+    await v.write.requestExit([await vault.read.sharesOf([alice.account.address])]); // a new request starts a new cooldown
+    await reverts(v.write.withdraw(), "NotReady");
+    await time.increase(7 * DAY);
+    await v.write.withdraw();
   });
 
   it("covers a gap for the engine only, capped per event", async () => {
@@ -223,6 +239,7 @@ describe("YutoriFuel", () => {
     await (await as(trader, "TestYutori", token.address)).write.approve([fuel.address, T(500)]);
     await (await as(trader, "YutoriFuel", fuel.address)).write.deposit([T(500)]);
     assert.equal(await fuel.read.fuelOf([trader.account.address]), T(500));
+    await grant(fuel as never, trader as never, { premium: T(500), burn: T(2_000) });
 
     await (await as(alice, "TestYutori", token.address)).write.approve([vault.address, T(1000)]);
     await (await as(alice, "YutoriVault", vault.address)).write.stake([T(1000)]);

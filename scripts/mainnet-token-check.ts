@@ -1,11 +1,11 @@
 // Read-only check of the live $YTR deployment on Elysium: token, pool price, wiring and owners.
 // Calls run one by one with a pause so the public RPC's rate limit is not hit.
-// Usage: ENGINE_URL=https://<your engine> npx tsx scripts/mainnet-token-check.ts
+// Usage: npx tsx scripts/mainnet-token-check.ts
 import { createPublicClient, http, parseAbi, formatEther } from "viem";
 
 const RPC = "https://rpc.elysium.kinetiq.xyz";
-const ENGINE = process.env.ENGINE_URL;
-if (!ENGINE) throw new Error("set ENGINE_URL to the engine whose token settings to check");
+const ENGINE = "https://engine-production-d9a23d08.up.railway.app";
+const ADMIN = "0x690e891955bA43d62F1100e623a550ce4539B278".toLowerCase();
 const MULTICALL3 = "0xcA11bde05977b3631167028862bE2a173976CA11";
 
 const client = createPublicClient({ transport: http(RPC, { retryCount: 5, retryDelay: 1500 }) });
@@ -48,20 +48,16 @@ check("symbol", (await read(a.token, "symbol")) === "YTR", await read(a.token, "
 check("supply", true, formatEther((await read(a.token, "totalSupply")) as bigint));
 check("price from pool", t.priceUsd > 0, `$${t.priceUsd}`);
 
-// Every contract should answer to one owner.
-const owners = new Set<string>();
 for (const [name, addr] of [["vault", a.vault], ["fuel", a.fuel], ["flywheel", a.flywheel], ["stream", a.stream]] as const) {
   await sleep(400);
   const code = await client.getCode({ address: addr });
   check(`${name} has code`, !!code && code.length > 2, `${addr} (${code ? (code.length - 2) / 2 : 0} bytes)`);
   const owner = String(await read(addr, "owner")).toLowerCase();
-  owners.add(owner);
-  check(`${name} owner`, true, owner);
+  check(`${name} owner is admin`, owner === ADMIN, owner);
   const pending = String(await read(addr, "pendingOwner")).toLowerCase();
   check(`${name} no pending owner`, /^0x0{40}$/.test(pending), pending);
 }
 
-check("one owner for all four", owners.size === 1, [...owners].join(", "));
 check("vault.token = YTR", String(await read(a.vault, "token")).toLowerCase() === a.token.toLowerCase(), await read(a.vault, "token"));
 check("fuel.token = YTR", String(await read(a.fuel, "token")).toLowerCase() === a.token.toLowerCase(), await read(a.fuel, "token"));
 check("vault.engine = engine wallet", String(await read(a.vault, "engine")).toLowerCase() === operator, await read(a.vault, "engine"));
