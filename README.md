@@ -10,8 +10,8 @@ can call the same keeper functions; the engine is just the one that always does.
 
 The engine's work is prepaid as fuel on Elysium, in $YTR or in USDC, and what it
 uses is burned. Stakers back Hard Floor (a gap past a trader's floor is paid back
-from the pool) and earn its premiums, flywheel buybacks and the token's creator
-fees in HYPE.
+from the pool) and earn its premiums, flywheel buybacks and part of the token's
+creator fees in HYPE.
 
 User docs: [yutori.trade/docs](https://yutori.trade/docs).
 
